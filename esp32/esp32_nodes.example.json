@@ -1,0 +1,18 @@
+{
+  "nodes": [
+    {
+      "node_id": "room1",
+      "transport": "sim",
+      "endpoint": "http://192.168.1.50",
+      "shared_token": "change-me-local-secret"
+    },
+    {
+      "node_id": "garage",
+      "transport": "mqtt",
+      "mqtt_broker": "127.0.0.1",
+      "mqtt_port": 1883,
+      "mqtt_prefix": "edge",
+      "shared_token": "change-me-local-secret"
+    }
+  ]
+}

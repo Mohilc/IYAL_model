@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.edge_ai/
+models/*.gguf
+finetune/data/
+finetune/checkpoints/
+benchmarks/*_report.json
+*.egg-info/
+dist/
+build/
