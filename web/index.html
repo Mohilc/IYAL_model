@@ -1,0 +1,941 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>IYAL — Fast On-Device Edge AI</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --bg-grad: radial-gradient(circle at 15% 10%, rgba(56, 189, 248, 0.08), transparent 40%),
+                 radial-gradient(circle at 85% 90%, rgba(16, 185, 129, 0.06), transparent 45%);
+      --panel: rgba(15, 23, 42, 0.88);
+      --panel-solid: #0f172a;
+      --card: rgba(30, 41, 59, 0.65);
+      --border: rgba(148, 163, 184, 0.16);
+      --border-hi: rgba(56, 189, 248, 0.45);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --accent-glow: rgba(56, 189, 248, 0.25);
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --radius: 14px;
+      --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; background: var(--bg); background-image: var(--bg-grad); color: var(--text); font-family: var(--font); }
+    body { display: grid; grid-template-columns: 330px 1fr; overflow: hidden; }
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.25); border-radius: 99px; }
+
+    /* Sidebar */
+    aside {
+      background: var(--panel); backdrop-filter: blur(12px);
+      border-right: 1px solid var(--border); padding: 14px;
+      display: flex; flex-direction: column; gap: 12px; overflow-y: auto;
+    }
+    .aside-head { display: flex; align-items: center; justify-content: space-between; }
+    .logo { display: flex; align-items: center; gap: 9px; font-weight: 800; font-size: 16px; letter-spacing: 0.6px; }
+    .logo-dot {
+      width: 10px; height: 10px; border-radius: 50%; background: var(--ok);
+      box-shadow: 0 0 10px var(--ok);
+    }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 12px; transition: border-color 0.15s;
+    }
+    .card:hover { border-color: rgba(148, 163, 184, 0.28); }
+    .card h3 {
+      margin: 0 0 8px 0; font-size: 11px; text-transform: uppercase;
+      letter-spacing: 0.8px; color: var(--muted); display: flex; justify-content: space-between; align-items: center;
+    }
+    .kv { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; margin: 5px 0; }
+    .kv span:first-child { color: var(--muted); }
+    .kv span:last-child { font-weight: 600; font-family: var(--mono); font-size: 12px; }
+
+    /* Main Chat Area */
+    main { display: flex; flex-direction: column; height: 100vh; min-width: 0; position: relative; }
+    header {
+      padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--panel);
+      backdrop-filter: blur(12px); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    }
+    .header-left, .header-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .pill {
+      font-size: 11.5px; font-weight: 600; padding: 4px 10px; border-radius: 999px;
+      background: rgba(30, 41, 59, 0.8); border: 1px solid var(--border); color: var(--accent);
+      display: inline-flex; align-items: center; gap: 5px;
+    }
+    .pill.ok { color: var(--ok); border-color: rgba(34, 197, 94, 0.35); }
+    .pill.warn { color: var(--warn); border-color: rgba(245, 158, 11, 0.35); }
+    .pill.danger { color: var(--danger); border-color: rgba(239, 68, 68, 0.35); }
+    .mobile-toggle { display: none; }
+
+    /* System-Aware Model Picker */
+    .model-list { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; max-height: 245px; overflow-y: auto; padding-right: 2px; }
+    .model-item {
+      background: rgba(15, 23, 42, 0.72); border: 1px solid var(--border); border-radius: 10px;
+      padding: 8px 9px; display: flex; flex-direction: column; gap: 5px; transition: border-color 0.15s;
+    }
+    .model-item.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.08); }
+    .model-item.heavy { opacity: 0.78; }
+    .model-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .model-name { font-size: 12.5px; font-weight: 700; color: var(--text); }
+    .model-meta { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+    .model-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .badge { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; }
+    .badge.optimal { color: var(--ok); border-color: rgba(34, 197, 94, 0.35); background: rgba(34, 197, 94, 0.08); }
+    .badge.tight { color: var(--warn); border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.08); }
+    .badge.heavy { color: var(--danger); border-color: rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.08); }
+    .pull-box {
+      display: none; margin: 6px 0 8px 0; padding: 8px 9px; border-radius: 10px;
+      background: rgba(15, 23, 42, 0.85); border: 1px solid var(--border-hi);
+    }
+    .pull-track { width: 100%; height: 6px; border-radius: 999px; background: rgba(148, 163, 184, 0.18); overflow: hidden; margin-top: 6px; }
+    .pull-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--ok)); transition: width 0.2s ease; }
+
+    /* Chat stream */
+    .chat-box {
+      flex: 1; overflow-y: auto; padding: 20px 24px;
+      display: flex; flex-direction: column; gap: 14px; scroll-behavior: smooth;
+    }
+    .msg-wrap { display: flex; flex-direction: column; max-width: min(760px, 88%); animation: fadeUp 0.16s ease-out; }
+    .msg-wrap.user { align-self: flex-end; align-items: flex-end; }
+    .msg-wrap.ai { align-self: flex-start; align-items: flex-start; }
+    @keyframes fadeUp { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+
+    .msg {
+      padding: 12px 15px; border-radius: var(--radius); font-size: 14px; line-height: 1.55;
+      white-space: pre-wrap; word-break: break-word; position: relative;
+    }
+    .msg.user {
+      background: linear-gradient(135deg, #2563eb, #1d4ed8); color: #fff;
+      border-bottom-right-radius: 4px; box-shadow: 0 4px 16px rgba(37, 99, 235, 0.25);
+    }
+    .msg.ai {
+      background: var(--panel-solid); border: 1px solid var(--border);
+      border-bottom-left-radius: 4px; box-shadow: 0 4px 18px rgba(0, 0, 0, 0.25);
+    }
+    .msg.ai.streaming::after {
+      content: "▋"; color: var(--accent); animation: blink 0.8s steps(1) infinite; margin-left: 2px;
+    }
+    @keyframes blink { 50% { opacity: 0; } }
+
+    .steps-box {
+      display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px;
+    }
+    .step-badge {
+      font-size: 11.5px; font-family: var(--mono); padding: 4px 9px; border-radius: 8px;
+      background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.3); color: #7dd3fc;
+      cursor: pointer;
+    }
+    .step-detail {
+      width: 100%; margin-top: 4px; padding: 8px; border-radius: 8px; font-size: 11.5px;
+      font-family: var(--mono); background: rgba(7, 11, 20, 0.8); border: 1px solid var(--border);
+      color: var(--muted); display: none; overflow-x: auto;
+    }
+    .msg-meta {
+      margin-top: 5px; display: flex; align-items: center; gap: 8px;
+      font-size: 11px; color: var(--muted); font-family: var(--mono);
+    }
+    .meta-btn {
+      background: transparent; border: none; color: var(--muted); padding: 2px 5px;
+      font-size: 11px; cursor: pointer; border-radius: 4px;
+    }
+    .meta-btn:hover { color: var(--accent); background: rgba(56, 189, 248, 0.1); }
+
+    /* Quick Prompt Bar */
+    .quick-bar {
+      display: flex; gap: 7px; padding: 8px 20px; overflow-x: auto;
+      border-top: 1px solid rgba(148, 163, 184, 0.08);
+    }
+    .chip {
+      flex-shrink: 0; background: var(--card); border: 1px solid var(--border); color: var(--text);
+      padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 500; cursor: pointer;
+      transition: all 0.15s;
+    }
+    .chip:hover { border-color: var(--accent); color: var(--accent); transform: translateY(-1px); }
+
+    /* Composer */
+    .composer {
+      padding: 12px 20px 16px 20px; background: var(--panel); border-top: 1px solid var(--border);
+      display: flex; gap: 8px; align-items: flex-end;
+    }
+    textarea.prompt-in {
+      flex: 1; resize: none; min-height: 42px; max-height: 150px;
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 12px; padding: 10px 13px; font-family: inherit; font-size: 14px; line-height: 1.4;
+      outline: none; transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    textarea.prompt-in:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-glow); }
+
+    input[type="text"], textarea, select {
+      width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 10px; font-family: inherit; font-size: 12.5px; color-scheme: dark;
+    }
+    button {
+      background: var(--accent); color: #04121f; border: none; border-radius: 10px;
+      padding: 9px 14px; font-weight: 700; font-size: 13px; cursor: pointer; transition: opacity 0.15s, transform 0.1s;
+    }
+    button:active { transform: scale(0.98); }
+    button.secondary { background: rgba(30, 41, 59, 0.9); color: var(--text); border: 1px solid var(--border); font-weight: 600; }
+    button.secondary:hover { border-color: var(--accent); }
+    button.danger { background: var(--danger); color: #fff; }
+    button.icon-btn { padding: 9px 11px; min-width: 40px; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .row { display: flex; gap: 6px; align-items: center; }
+    .small { font-size: 11.5px; color: var(--muted); }
+    .tag-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+    .fact-pill {
+      display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-family: var(--mono);
+      background: rgba(15, 23, 42, 0.9); border: 1px solid var(--border); border-radius: 6px; padding: 3px 7px;
+    }
+    .fact-pill button { padding: 0 3px; font-size: 11px; background: transparent; color: var(--muted); }
+    .fact-pill button:hover { color: var(--danger); }
+
+    .dropzone {
+      border: 1px dashed var(--border); border-radius: 8px; padding: 7px; text-align: center;
+      font-size: 11.5px; color: var(--muted); margin-top: 6px; cursor: pointer;
+    }
+    .dropzone.over { border-color: var(--accent); color: var(--accent); background: rgba(56, 189, 248, 0.08); }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(2, 6, 23, 0.78); backdrop-filter: blur(4px);
+      display: none; align-items: center; justify-content: center; padding: 16px; z-index: 60;
+    }
+    .modal {
+      background: var(--panel-solid); border: 1px solid var(--warn); border-radius: var(--radius);
+      max-width: 460px; width: 100%; padding: 20px; box-shadow: 0 18px 50px rgba(0,0,0,0.5);
+    }
+    .modal h2 { margin: 0 0 8px 0; font-size: 16px; color: var(--warn); }
+
+    @media (max-width: 900px) {
+      body { grid-template-columns: 1fr; }
+      aside {
+        position: fixed; inset: 0 auto 0 0; width: 310px; z-index: 40;
+        transform: translateX(-105%); transition: transform 0.2s ease;
+      }
+      aside.open { transform: translateX(0); box-shadow: 12px 0 40px rgba(0, 0, 0, 0.6); }
+      .mobile-toggle { display: inline-flex; }
+      .chat-box { padding: 14px; }
+    }
+  </style>
+</head>
+<body>
+  <aside id="sidebar">
+    <div class="aside-head">
+      <div class="logo"><span class="logo-dot"></span>IYAL EDGE-AI</div>
+      <button class="secondary mobile-toggle" id="close-side" type="button" style="padding:4px 9px;">✕</button>
+    </div>
+
+    <div class="card">
+      <h3>Hardware & Auto-Tier <span id="hw-tier" class="pill">-</span></h3>
+      <div class="kv"><span>RAM Free</span><span id="hw-ram">-</span></div>
+      <div class="kv"><span>CPU Cores</span><span id="hw-cpu">-</span></div>
+      <div class="kv"><span>TTFT / Speed</span><span id="last-speed">-</span></div>
+    </div>
+
+    <div class="card">
+      <h3>Model & Runtime <span id="ollama-dot" class="pill">-</span></h3>
+      <div class="row" style="margin-bottom:6px;">
+        <select id="backend-select" aria-label="Backend">
+          <option value="mock">Mock (Instant Test)</option>
+          <option value="ollama">Ollama (Local HTTP)</option>
+          <option value="llama_server">llama-server (GGUF)</option>
+        </select>
+      </div>
+      <div class="row" style="justify-content:space-between; margin:4px 0;">
+        <span id="model-fit-summary" class="small">Scanning system fit...</span>
+        <label class="small" style="display:flex;align-items:center;gap:4px;cursor:pointer;white-space:nowrap;">
+          <input id="show-heavy-chk" type="checkbox" style="width:auto;margin:0;" /> Show heavy
+        </label>
+      </div>
+      <div id="model-list" class="model-list"></div>
+      <div id="pull-progress-wrap" class="pull-box">
+        <div class="row" style="justify-content:space-between;">
+          <span id="pull-title" class="small" style="color:var(--text);font-weight:600;">Downloading...</span>
+          <span id="pull-pct" class="small" style="font-family:var(--mono);">0%</span>
+        </div>
+        <div id="pull-status" class="small" style="margin-top:2px;">Connecting...</div>
+        <div class="pull-track"><div id="pull-bar-fill" class="pull-fill"></div></div>
+      </div>
+      <div class="row" style="margin-bottom:8px;">
+        <input id="model-input" type="text" placeholder="Custom Ollama tag" aria-label="Model tag" />
+        <button id="pull-custom-btn" type="button" style="padding:7px 10px;">Pull</button>
+        <button id="apply-cfg-btn" class="secondary" type="button" style="padding:7px 10px;">Set</button>
+      </div>
+      <label class="small">Reasoning (/think toggle)</label>
+      <select id="think-mode" style="margin:4px 0 8px 0;">
+        <option value="auto" selected>Auto (COMPLEX only)</option>
+        <option value="off">Off (/no_think — fastest)</option>
+        <option value="on">On (/think)</option>
+      </select>
+      <div class="row" style="justify-content:space-between;">
+        <span class="small">Online Search</span>
+        <button id="online-btn" class="secondary" type="button" style="padding:5px 10px;">OFFLINE</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>ESP32 Room1 Node</h3>
+      <div class="kv"><span>Temp / Hum</span><span id="esp-temp">-</span></div>
+      <div class="row" style="margin:6px 0;">
+        <input id="sim-temp-slider" type="range" min="10" max="45" step="0.5" value="32.5" style="flex:1;" />
+        <span id="sim-temp-lbl" style="font-family:var(--mono);font-size:12px;min-width:44px;text-align:right;">32.5°C</span>
+      </div>
+      <div class="row" style="gap:6px;">
+        <button id="toggle-fan" class="secondary" type="button" style="flex:1;padding:6px;">Fan: OFF</button>
+        <button id="toggle-led" class="secondary" type="button" style="flex:1;padding:6px;">LED: OFF</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Local Vector RAG <span id="rag-count" class="pill">0</span></h3>
+      <input id="rag-title" type="text" placeholder="notes/wiring.md" style="margin-bottom:6px;" />
+      <textarea id="rag-body" rows="2" placeholder="Paste note text to index locally..."></textarea>
+      <div class="row" style="margin-top:6px;">
+        <button id="rag-add-btn" class="secondary" type="button" style="flex:1;padding:6px;">Index Note</button>
+      </div>
+      <div class="dropzone" id="rag-drop">Drop .txt / .md / .json file or click</div>
+      <input id="rag-file" type="file" accept=".txt,.md,.json,.csv,.rs,.py,.ino" hidden />
+    </div>
+
+    <div class="card">
+      <h3>Saved Memory</h3>
+      <div class="row" style="margin-bottom:4px;">
+        <input id="mem-k" type="text" placeholder="key" style="width:40%;" />
+        <input id="mem-v" type="text" placeholder="value" style="width:45%;" />
+        <button id="mem-save" class="secondary" type="button" style="padding:6px 8px;">+</button>
+      </div>
+      <div id="memory-list" class="tag-row"></div>
+    </div>
+  </aside>
+
+  <main>
+    <header>
+      <div class="header-left">
+        <button class="secondary mobile-toggle" id="open-side" type="button">☰</button>
+        <span class="pill ok" id="privacy-pill">Offline-First</span>
+        <span class="pill" id="backend-pill">rust-mock</span>
+        <span class="pill" id="route-pill">Ready</span>
+      </div>
+      <div class="header-right">
+        <button id="tts-btn" class="secondary" type="button" title="Toggle voice replies">Voice: OFF</button>
+        <button id="clear-btn" class="secondary" type="button">Clear</button>
+        <button id="bench-btn" class="secondary" type="button">Run 50-Bench</button>
+      </div>
+    </header>
+
+    <div class="chat-box" id="chat-box">
+      <div class="msg-wrap ai">
+        <div class="msg ai">Hi, I am <strong>IYAL</strong> — your ultra-fast private on-device assistant running in pure Rust. Ask anything, search local notes, run calculations, or control ESP32 devices.</div>
+      </div>
+    </div>
+
+    <div class="quick-bar">
+      <button class="chip" data-prompt="Hello! Who are you?">Who are you?</button>
+      <button class="chip" data-prompt="If room1 temp is above 30C then turn on the fan.">Auto-Cool Room1</button>
+      <button class="chip" data-prompt="Calculate (145 * 28) + sqrt(144)">Math (AST)</button>
+      <button class="chip" data-prompt="What is the current local time?">Local Time</button>
+      <button class="chip" data-prompt="Search my notes for GPIO fan relay pin.">Search Notes</button>
+      <button class="chip" data-prompt="Remember that my name is Mohil.">Save Name</button>
+      <button class="chip" data-prompt="Turn on the heater in room1.">Safety Gate</button>
+    </div>
+
+    <form class="composer" id="chat-form">
+      <button id="mic-btn" class="secondary icon-btn" type="button" title="Voice input">🎤</button>
+      <textarea id="chat-input" class="prompt-in" rows="1" placeholder="Message IYAL (Enter to send, Shift+Enter for newline)..."></textarea>
+      <button id="stop-btn" class="danger" type="button" style="display:none;">Stop</button>
+      <button id="send-btn" type="submit">Send</button>
+    </form>
+  </main>
+
+  <div class="modal-backdrop" id="confirm-modal">
+    <div class="modal">
+      <h2>Safety Confirmation Required</h2>
+      <p id="confirm-reason" style="font-size:13.5px;line-height:1.45;"></p>
+      <pre id="confirm-args" style="background:#070b14;padding:10px;border-radius:8px;font-size:12px;overflow:auto;border:1px solid var(--border);"></pre>
+      <div class="row" style="justify-content:flex-end;margin-top:14px;">
+        <button id="confirm-deny" class="secondary" type="button">Deny</button>
+        <button id="confirm-allow" class="danger" type="button">Allow Action</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const chatBox = document.getElementById("chat-box");
+    const chatForm = document.getElementById("chat-form");
+    const chatInput = document.getElementById("chat-input");
+    const sendBtn = document.getElementById("send-btn");
+    const stopBtn = document.getElementById("stop-btn");
+    const onlineBtn = document.getElementById("online-btn");
+    const thinkSelect = document.getElementById("think-mode");
+    const backendSelect = document.getElementById("backend-select");
+    const modelInput = document.getElementById("model-input");
+    const sidebar = document.getElementById("sidebar");
+
+    let allowOnline = false;
+    let voiceEnabled = false;
+    let pendingConfirmId = null;
+    let activeAbort = null;
+    let activePull = false;
+    let lastModelsData = null;
+    let room1State = { sensors: {}, devices: {} };
+
+    document.getElementById("open-side").onclick = () => sidebar.classList.add("open");
+    document.getElementById("close-side").onclick = () => sidebar.classList.remove("open");
+
+    // Auto-resize composer textarea
+    chatInput.addEventListener("input", () => {
+      chatInput.style.height = "auto";
+      chatInput.style.height = Math.min(chatInput.scrollHeight, 150) + "px";
+    });
+    chatInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        chatForm.requestSubmit();
+      }
+    });
+
+    function extractStreamDisplay(raw) {
+      const noThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+      const m = noThink.match(/"final"\s*:\s*"((?:[^"\\]|\\.)*)/);
+      if (m) return m[1].replace(/\\n/g, "\n").replace(/\\"/g, '"');
+      if (noThink.startsWith("{") && noThink.includes('"tool"')) return "Running tool...";
+      return noThink;
+    }
+
+    function createAiBubble() {
+      const wrap = document.createElement("div");
+      wrap.className = "msg-wrap ai";
+      const stepsBox = document.createElement("div");
+      stepsBox.className = "steps-box";
+      const msg = document.createElement("div");
+      msg.className = "msg ai streaming";
+      msg.textContent = "Thinking...";
+      const meta = document.createElement("div");
+      meta.className = "msg-meta";
+      wrap.appendChild(stepsBox);
+      wrap.appendChild(msg);
+      wrap.appendChild(meta);
+      chatBox.appendChild(wrap);
+      chatBox.scrollTop = chatBox.scrollHeight;
+      return { wrap, stepsBox, msg, meta };
+    }
+
+    function addUserBubble(text) {
+      const wrap = document.createElement("div");
+      wrap.className = "msg-wrap user";
+      const msg = document.createElement("div");
+      msg.className = "msg user";
+      msg.textContent = text;
+      wrap.appendChild(msg);
+      chatBox.appendChild(wrap);
+      chatBox.scrollTop = chatBox.scrollHeight;
+    }
+
+    async function refreshStatus() {
+      const res = await fetch("/api/status");
+      const s = await res.json();
+      document.getElementById("hw-tier").textContent = s.recommendation.tier;
+      document.getElementById("hw-ram").textContent = s.device.available_ram_gb + " / " + s.device.total_ram_gb + " GB";
+      document.getElementById("hw-cpu").textContent = s.device.physical_cores + " phys / " + s.device.logical_cores + " log";
+      document.getElementById("rag-count").textContent = s.rag_chunks;
+
+      if (s.backend.kind) backendSelect.value = s.backend.kind;
+      if (!modelInput.matches(":focus")) modelInput.value = s.backend.model;
+      document.getElementById("backend-pill").textContent = s.backend.name + " · " + s.backend.model;
+
+      allowOnline = !!s.allow_online;
+      onlineBtn.textContent = allowOnline ? "ONLINE" : "OFFLINE";
+      const pPill = document.getElementById("privacy-pill");
+      pPill.textContent = allowOnline ? "Online Enabled" : "Offline-First";
+      pPill.className = "pill " + (allowOnline ? "warn" : "ok");
+
+      room1State = s.esp32_room1 || { sensors: {}, devices: {} };
+      const t = room1State.sensors?.temp ?? 25;
+      const h = room1State.sensors?.humidity ?? 54;
+      document.getElementById("esp-temp").textContent = `${t}°C / ${h}%`;
+      document.getElementById("sim-temp-slider").value = t;
+      document.getElementById("sim-temp-lbl").textContent = `${t}°C`;
+      document.getElementById("toggle-fan").textContent = "Fan: " + (room1State.devices?.fan ? "ON" : "OFF");
+      document.getElementById("toggle-led").textContent = "LED: " + (room1State.devices?.led ? "ON" : "OFF");
+
+      const memBox = document.getElementById("memory-list");
+      memBox.innerHTML = "";
+      const entries = Object.entries(s.memory_facts || {});
+      if (!entries.length) {
+        memBox.innerHTML = '<span class="small">None yet.</span>';
+      } else {
+        for (const [k, v] of entries) {
+          const pill = document.createElement("span");
+          pill.className = "fact-pill";
+          pill.textContent = `${k}: ${v}`;
+          const del = document.createElement("button");
+          del.type = "button";
+          del.textContent = "✕";
+          del.onclick = async () => {
+            await fetch("/api/memory", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({action:"delete", key:k}) });
+            refreshStatus();
+          };
+          pill.appendChild(del);
+          memBox.appendChild(pill);
+        }
+      }
+    }
+
+    async function sendMessage(text) {
+      if (!text.trim()) return;
+      sidebar.classList.remove("open");
+      addUserBubble(text);
+      chatInput.value = "";
+      chatInput.style.height = "auto";
+      sendBtn.style.display = "none";
+      stopBtn.style.display = "inline-block";
+
+      const bubble = createAiBubble();
+      let rawStream = "";
+      activeAbort = new AbortController();
+
+      try {
+        const res = await fetch("/api/chat/stream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: activeAbort.signal,
+          body: JSON.stringify({
+            message: text,
+            thinking_mode: thinkSelect.value,
+            allow_online: allowOnline
+          })
+        });
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const events = buffer.split("\n\n");
+          buffer = events.pop() || "";
+          for (const ev of events) {
+            const line = ev.split("\n").find((l) => l.startsWith("data: "));
+            if (!line) continue;
+            const payload = JSON.parse(line.slice(6));
+            if (payload.type === "route") {
+              document.getElementById("route-pill").textContent = payload.route + (payload.use_thinking ? " + THINK" : "");
+            } else if (payload.type === "step") {
+              const badge = document.createElement("span");
+              badge.className = "step-badge";
+              badge.textContent = `⚙ ${payload.tool}`;
+              const detail = document.createElement("pre");
+              detail.className = "step-detail";
+              detail.textContent = JSON.stringify({ args: payload.args, result: payload.result }, null, 2);
+              badge.onclick = () => { detail.style.display = detail.style.display === "block" ? "none" : "block"; };
+              bubble.stepsBox.appendChild(badge);
+              bubble.stepsBox.appendChild(detail);
+            } else if (payload.type === "token") {
+              rawStream += payload.token;
+              const shown = extractStreamDisplay(rawStream);
+              if (shown) bubble.msg.textContent = shown;
+              chatBox.scrollTop = chatBox.scrollHeight;
+            } else if (payload.type === "confirm_required") {
+              pendingConfirmId = payload.confirm_id;
+              document.getElementById("confirm-reason").textContent = payload.reason;
+              document.getElementById("confirm-args").textContent = JSON.stringify({ tool: payload.tool, args: payload.args }, null, 2);
+              document.getElementById("confirm-modal").style.display = "flex";
+            } else if (payload.type === "done") {
+              bubble.msg.classList.remove("streaming");
+              bubble.msg.textContent = payload.final_answer;
+              document.getElementById("last-speed").textContent = `${payload.ttft_ms ?? payload.latency_ms}ms · ${payload.tokens_per_sec} tok/s`;
+              const info = document.createElement("span");
+              info.textContent = `${payload.route} · ${payload.tool_calls_made} tool(s) · ${payload.latency_ms} ms · ${payload.tokens_per_sec} tok/s`;
+              const copyBtn = document.createElement("button");
+              copyBtn.className = "meta-btn";
+              copyBtn.type = "button";
+              copyBtn.textContent = "Copy";
+              copyBtn.onclick = () => navigator.clipboard?.writeText(payload.final_answer);
+              bubble.meta.appendChild(info);
+              bubble.meta.appendChild(copyBtn);
+              if (voiceEnabled && "speechSynthesis" in window) {
+                window.speechSynthesis.cancel();
+                window.speechSynthesis.speak(new SpeechSynthesisUtterance(payload.final_answer));
+              }
+            } else if (payload.type === "error") {
+              bubble.msg.classList.remove("streaming");
+              bubble.msg.textContent = "Error: " + payload.error;
+            }
+          }
+        }
+      } catch (err) {
+        bubble.msg.classList.remove("streaming");
+        if (err.name === "AbortError") {
+          bubble.msg.textContent += " [Stopped]";
+        } else {
+          bubble.msg.textContent = "Connection error: " + err.message;
+        }
+      } finally {
+        activeAbort = null;
+        sendBtn.style.display = "inline-block";
+        stopBtn.style.display = "none";
+        chatBox.scrollTop = chatBox.scrollHeight;
+        await refreshStatus();
+      }
+    }
+
+    stopBtn.onclick = () => activeAbort?.abort();
+
+    async function respondConfirm(approved) {
+      if (!pendingConfirmId) return;
+      const cid = pendingConfirmId;
+      pendingConfirmId = null;
+      document.getElementById("confirm-modal").style.display = "none";
+      await fetch("/api/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ confirm_id: cid, approved })
+      });
+    }
+
+    document.getElementById("confirm-allow").onclick = () => respondConfirm(true);
+    document.getElementById("confirm-deny").onclick = () => respondConfirm(false);
+    chatForm.onsubmit = (e) => { e.preventDefault(); sendMessage(chatInput.value); };
+    document.querySelectorAll(".chip").forEach((c) => { c.onclick = () => sendMessage(c.dataset.prompt); });
+
+    async function selectModel(tag, backend = "ollama") {
+      const res = await fetch("/api/models/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: tag, backend })
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        alert("Failed to select model: " + (err.error || res.status));
+        return;
+      }
+      await Promise.all([refreshStatus(), refreshModels()]);
+    }
+
+    async function pullModel(tag) {
+      const clean = (tag || "").trim();
+      if (!clean) return;
+      if (activePull) {
+        alert("A model download is already in progress.");
+        return;
+      }
+      activePull = true;
+      const wrap = document.getElementById("pull-progress-wrap");
+      const title = document.getElementById("pull-title");
+      const statusEl = document.getElementById("pull-status");
+      const pctEl = document.getElementById("pull-pct");
+      const fillEl = document.getElementById("pull-bar-fill");
+      wrap.style.display = "block";
+      title.textContent = "Downloading " + clean;
+      statusEl.textContent = "Connecting to Ollama...";
+      pctEl.textContent = "0%";
+      fillEl.style.width = "4%";
+      renderModelList();
+
+      try {
+        const res = await fetch("/api/models/pull", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ model: clean })
+        });
+        if (!res.ok || !res.body) {
+          const err = await res.json().catch(() => ({ error: "HTTP " + res.status }));
+          statusEl.textContent = "Error: " + (err.error || "Download failed");
+          return;
+        }
+        const reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const frames = buf.split("\n\n");
+          buf = frames.pop() || "";
+          for (const frame of frames) {
+            for (const line of frame.split("\n")) {
+              if (!line.startsWith("data: ")) continue;
+              let ev;
+              try { ev = JSON.parse(line.slice(6)); } catch { continue; }
+              if (ev.type === "progress") {
+                const mbDone = ev.completed ? (ev.completed / 1048576).toFixed(0) : "0";
+                const mbTotal = ev.total ? (ev.total / 1048576).toFixed(0) : "";
+                statusEl.textContent = mbTotal ? `${ev.status} (${mbDone} / ${mbTotal} MB)` : (ev.status || "Pulling...");
+                if (typeof ev.percent === "number" && ev.percent >= 0) {
+                  const p = Math.round(ev.percent);
+                  pctEl.textContent = p + "%";
+                  fillEl.style.width = Math.max(4, p) + "%";
+                }
+              } else if (ev.type === "error") {
+                statusEl.textContent = "Failed: " + ev.error;
+                pctEl.textContent = "ERR";
+              } else if (ev.type === "done") {
+                statusEl.textContent = "Ready & active: " + ev.model;
+                pctEl.textContent = "100%";
+                fillEl.style.width = "100%";
+              }
+            }
+          }
+        }
+      } catch (e) {
+        statusEl.textContent = "Network error: " + e.message;
+      } finally {
+        activePull = false;
+        await Promise.all([refreshStatus(), refreshModels()]);
+      }
+    }
+
+    function renderModelList() {
+      const box = document.getElementById("model-list");
+      const summary = document.getElementById("model-fit-summary");
+      const dot = document.getElementById("ollama-dot");
+      const showHeavy = document.getElementById("show-heavy-chk").checked;
+      box.innerHTML = "";
+      if (!lastModelsData) return;
+
+      const d = lastModelsData;
+      dot.textContent = d.ollama_running ? "Ollama Online" : "Ollama Offline";
+      dot.className = "pill " + (d.ollama_running ? "ok" : "warn");
+
+      const allModels = d.models || [];
+      const compatCount = allModels.filter((m) => m.fits_system).length;
+      const ramGb = d.device?.total_ram_gb ?? "?";
+      summary.textContent = `${compatCount}/${allModels.length} fit your ${ramGb} GB RAM`;
+
+      const visible = showHeavy ? allModels : allModels.filter((m) => m.fits_system || m.installed || m.active);
+      for (const m of visible) {
+        const item = document.createElement("div");
+        item.className = "model-item" + (m.active ? " active" : "") + (m.compatibility === "heavy" ? " heavy" : "");
+
+        const top = document.createElement("div");
+        top.className = "model-top";
+        const name = document.createElement("span");
+        name.className = "model-name";
+        name.textContent = m.label + (m.recommended ? " ★" : "");
+        const badge = document.createElement("span");
+        badge.className = "badge " + m.compatibility;
+        badge.textContent = m.compatibility === "optimal" ? "Optimal" : m.compatibility === "tight" ? "Tight RAM" : "Too Heavy";
+        top.appendChild(name);
+        top.appendChild(badge);
+
+        const meta = document.createElement("div");
+        meta.className = "model-meta";
+        meta.textContent = `${m.tag} · ~${m.size_gb} GB · min ${m.min_total_ram_gb}G`;
+
+        const foot = document.createElement("div");
+        foot.className = "model-foot";
+        const role = document.createElement("span");
+        role.className = "small";
+        role.textContent = m.installed ? `✓ Downloaded · ${m.role}` : m.role;
+        foot.appendChild(role);
+
+        if (m.active) {
+          const cur = document.createElement("span");
+          cur.className = "pill ok";
+          cur.textContent = "In Use";
+          foot.appendChild(cur);
+        } else if (m.installed) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "secondary";
+          btn.style.cssText = "padding:4px 9px;font-size:11.5px;flex-shrink:0;";
+          btn.textContent = "Use";
+          btn.disabled = activePull;
+          btn.onclick = () => selectModel(m.tag, "ollama");
+          foot.appendChild(btn);
+        } else {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.style.cssText = "padding:4px 9px;font-size:11.5px;flex-shrink:0;";
+          btn.textContent = "Download";
+          btn.disabled = activePull;
+          btn.onclick = () => {
+            if (!d.ollama_running) {
+              alert("Ollama is offline. Start Ollama locally (http://127.0.0.1:11434) before downloading.");
+              return;
+            }
+            if (m.compatibility === "heavy" && !confirm(`${m.tag} needs ~${m.min_total_ram_gb} GB RAM and may swap/slow down on your ${ramGb} GB system. Download anyway?`)) {
+              return;
+            }
+            pullModel(m.tag);
+          };
+          foot.appendChild(btn);
+        }
+
+        item.appendChild(top);
+        item.appendChild(meta);
+        item.appendChild(foot);
+        box.appendChild(item);
+      }
+
+      for (const g of (d.local_ggufs || [])) {
+        const item = document.createElement("div");
+        item.className = "model-item" + (g.active ? " active" : "");
+        const top = document.createElement("div");
+        top.className = "model-top";
+        const name = document.createElement("span");
+        name.className = "model-name";
+        name.textContent = g.name;
+        const badge = document.createElement("span");
+        badge.className = "badge optimal";
+        badge.textContent = "Local GGUF";
+        top.appendChild(name);
+        top.appendChild(badge);
+        const foot = document.createElement("div");
+        foot.className = "model-foot";
+        const info = document.createElement("span");
+        info.className = "small";
+        info.textContent = `${g.size_gb} GB · llama-server`;
+        foot.appendChild(info);
+        if (g.active) {
+          const cur = document.createElement("span");
+          cur.className = "pill ok";
+          cur.textContent = "In Use";
+          foot.appendChild(cur);
+        } else {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "secondary";
+          btn.style.cssText = "padding:4px 9px;font-size:11.5px;";
+          btn.textContent = "Use";
+          btn.onclick = () => selectModel(g.name, "llama_server");
+          foot.appendChild(btn);
+        }
+        item.appendChild(top);
+        item.appendChild(foot);
+        box.appendChild(item);
+      }
+    }
+
+    async function refreshModels() {
+      try {
+        const res = await fetch("/api/models");
+        if (!res.ok) return;
+        lastModelsData = await res.json();
+        renderModelList();
+      } catch {}
+    }
+
+    document.getElementById("show-heavy-chk").onchange = () => renderModelList();
+    document.getElementById("pull-custom-btn").onclick = () => {
+      const tag = modelInput.value.trim();
+      if (!tag) { modelInput.focus(); return; }
+      pullModel(tag);
+    };
+
+    document.getElementById("apply-cfg-btn").onclick = async () => {
+      await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ backend: backendSelect.value, model: modelInput.value })
+      });
+      await Promise.all([refreshStatus(), refreshModels()]);
+    };
+    onlineBtn.onclick = async () => {
+      allowOnline = !allowOnline;
+      await fetch("/api/config", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ allow_online: allowOnline }) });
+      await refreshStatus();
+    };
+    document.getElementById("tts-btn").onclick = () => {
+      voiceEnabled = !voiceEnabled;
+      document.getElementById("tts-btn").textContent = voiceEnabled ? "Voice: ON" : "Voice: OFF";
+    };
+    document.getElementById("clear-btn").onclick = async () => {
+      await fetch("/api/session/clear", { method: "POST" });
+      chatBox.innerHTML = "";
+      const b = createAiBubble();
+      b.msg.classList.remove("streaming");
+      b.msg.textContent = "Session cleared. Ready for a fresh conversation.";
+    };
+
+    // ESP32 quick controls
+    const slider = document.getElementById("sim-temp-slider");
+    slider.oninput = () => { document.getElementById("sim-temp-lbl").textContent = `${slider.value}°C`; };
+    slider.onchange = async () => {
+      await fetch("/api/esp32/sim", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ node:"room1", sensor:"temp", value: parseFloat(slider.value) }) });
+      await refreshStatus();
+    };
+    document.getElementById("toggle-fan").onclick = async () => {
+      const next = room1State.devices?.fan ? 0 : 1;
+      await fetch("/api/esp32/sim", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ node:"room1", device:"fan", value: next }) });
+      await refreshStatus();
+    };
+    document.getElementById("toggle-led").onclick = async () => {
+      const next = room1State.devices?.led ? 0 : 1;
+      await fetch("/api/esp32/sim", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ node:"room1", device:"led", value: next }) });
+      await refreshStatus();
+    };
+
+    // RAG text & drag-drop ingestion
+    document.getElementById("rag-add-btn").onclick = async () => {
+      const source = document.getElementById("rag-title").value || "notes/web_note.md";
+      const content = document.getElementById("rag-body").value;
+      if (!content.trim()) return;
+      await fetch("/api/rag/ingest", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ source, content }) });
+      document.getElementById("rag-body").value = "";
+      await refreshStatus();
+    };
+    const drop = document.getElementById("rag-drop");
+    const fileIn = document.getElementById("rag-file");
+    drop.onclick = () => fileIn.click();
+    drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
+    drop.ondragleave = () => drop.classList.remove("over");
+    drop.ondrop = async (e) => {
+      e.preventDefault(); drop.classList.remove("over");
+      for (const f of e.dataTransfer.files) {
+        const content = await f.text();
+        await fetch("/api/rag/ingest", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ source: f.name, content }) });
+      }
+      await refreshStatus();
+    };
+    fileIn.onchange = async () => {
+      for (const f of fileIn.files) {
+        const content = await f.text();
+        await fetch("/api/rag/ingest", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ source: f.name, content }) });
+      }
+      await refreshStatus();
+    };
+
+    // Memory quick save
+    document.getElementById("mem-save").onclick = async () => {
+      const k = document.getElementById("mem-k").value;
+      const v = document.getElementById("mem-v").value;
+      if (!k.trim() || !v.trim()) return;
+      await fetch("/api/memory", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ action:"save", key:k, value:v }) });
+      document.getElementById("mem-k").value = "";
+      document.getElementById("mem-v").value = "";
+      await refreshStatus();
+    };
+
+    // Voice input (Web Speech API)
+    document.getElementById("mic-btn").onclick = () => {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) { alert("Speech recognition not supported in this browser."); return; }
+      const rec = new SR();
+      rec.lang = "en-US";
+      rec.onresult = (e) => { chatInput.value = e.results[0][0].transcript; chatForm.requestSubmit(); };
+      rec.start();
+    };
+
+    document.getElementById("bench-btn").onclick = async () => {
+      const b = createAiBubble();
+      b.msg.textContent = "Running 50-prompt benchmark...";
+      const res = await fetch("/api/bench", { method: "POST" });
+      const data = await res.json();
+      b.msg.classList.remove("streaming");
+      b.msg.textContent = `Benchmark (${data.runtime}): ${data.passed}/${data.total_prompts} passed (${data.pass_rate_pct}%), strict JSON ${data.strict_json_rate_pct}%, total ${data.total_ms} ms (${data.avg_ms_per_prompt} ms/prompt).`;
+    };
+
+    refreshStatus();
+    refreshModels();
+  </script>
+</body>
+</html>

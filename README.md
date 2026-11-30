@@ -1,97 +1,36 @@
-# IYAL — Zero-Lag On-Device LLM + ReAct Agent
+# IYAL — Pure-Rust Zero-Lag On-Device LLM + ReAct Agent
 
-**IYAL** is a lightweight, offline-first, dual-runtime (`llama.cpp` GGUF + `Ollama`) agentic AI stack engineered for **phones, low-end/mid-range laptops (4–16 GB RAM), Raspberry Pi, and hybrid ESP32 sensor/actuator nodes**.
+**IYAL** is a pure zero-dependency **Rust** (`iyal-rs`) on-device AI agent and runtime designed for **phones, low-end/mid-range laptops (4–16 GB RAM), Raspberry Pi, and hybrid ESP32 sensor/actuator nodes**, paired with a GPU Colab QLoRA + DPO fine-tuning kit.
 
 ## Key Features
-- **Auto-Tier Hardware Selection** (`src/edge_ai/hardware.py`): Probes RAM, physical vs logical CPU cores, Apple Silicon, and battery state to choose the fastest Q4_K_M model without RAM swapping.
-- **Zero-Lag Hybrid Router** (`src/edge_ai/router.py`): Stage 1 deterministic rule router (`0 ms`) + optional Stage 2 `0.8B` classifier on 16 GB+ machines, plus automatic `/think` vs `/no_think` switching.
-- **Constrained JSON + GBNF Decoding** (`src/edge_ai/schema.py`): Enforces `{"tool": ..., "args": ...}` or `{"final": ...}` via `llama.cpp` GBNF grammar or Ollama JSON Schema `format` at `temperature=0`.
-- **Curated 6-Tool ReAct Loop** (`src/edge_ai/tools.py`, max 5 steps):
-  1. `calculator` — Safe AST math parser (no `eval()`)
-  2. `datetime_now` — Local or IANA timezone clock
-  3. `search_notes` — Hybrid SQLite FTS5 + vector RAG over `.txt`/`.md`/`.pdf`
-  4. `web_search` — Offline-disabled by default; DuckDuckGo Instant API when `--online` is enabled
-  5. `esp32_control` — Read sensors & switch allowed actuators over HTTP, MQTT, or built-in simulator
-  6. `memory_store` — Persistent SQLite user facts + `<80-word` rolling summarization
-- **Hardware-Enforced Safety** (`src/edge_ai/safety.py`): Tool allow-list, private LAN enforcement, servo bounds, and explicit confirmation prompts before switching `relay`, `heater`, `motor`, `lock`, or `pump`.
-- **ESP32 Hybrid Firmware** (`esp32/`): Ready-to-flash Arduino HTTP (`esp32_http_node.ino`) and offline MQTT (`esp32_mqtt_node.ino`) receivers with token auth and GPIO pin allow-lists.
-- **50-Prompt Benchmark & LoRA/DPO Kit** (`benchmarks/`, `finetune/`): Measures TTFT, tokens/sec, peak RSS RAM, strict JSON validity, and tool accuracy.
+- **Pure Compiled Rust Runtime** ([rust/](file:///w:/small%20llm/rust/Cargo.toml)): `0` external crates, `<1 MB` standalone binary (`iyal-rs.exe`), sub-millisecond routing, cosine vector RAG, safe math evaluation, and HTTP/SSE Web UI.
+- **Auto-Tier Hardware Selection** ([hardware.rs](file:///w:/small%20llm/rust/src/hardware.rs)): Probes OS RAM & physical CPU cores natively via Win32 FFI / `/proc` to choose `Qwen3.5-0.8B`, `MiniCPM5-1B`, `LFM2.5-2.6B`, or `Qwen3.5-4B/9B` (`Q4_K_M`).
+- **Trained Hybrid Router + Binary Weights** ([router.rs](file:///w:/small%20llm/rust/src/router.rs), [trainer.rs](file:///w:/small%20llm/rust/src/trainer.rs)): Stage 1 deterministic rules + Stage 2 TF-IDF Softmax classifier (`iyal_router_model.bin`, `454 KB`), trained and grid-searched natively in pure Rust.
+- **Constrained GBNF / JSON Decoding** ([schema.rs](file:///w:/small%20llm/rust/src/schema.rs)): Sends strict JSON Schema (`Ollama format`) and GBNF grammar (`llama-server grammar`) at `temperature=0`.
+- **Curated 6-Tool ReAct Loop** (`calculator`, `datetime_now`, `search_notes`, `web_search`, `esp32_control`, `memory_store`) with persistent local RAG/memory and safety confirmation gates ([esp32.rs](file:///w:/small%20llm/rust/src/esp32.rs)).
+- **ESP32 Firmware & GPU Fine-Tuning**: Ready-to-flash Arduino HTTP/MQTT nodes ([esp32/](file:///w:/small%20llm/esp32/README.md)) and Google Colab T4 QLoRA + DPO notebook ([IYAL_Colab_Train_T4.ipynb](file:///w:/small%20llm/finetune/IYAL_Colab_Train_T4.ipynb)).
 
-## Model Matrix by Device Tier
+## Build & Run (Pure Rust)
 
-| Device Tier | RAM / Hardware | Primary Model (`Q4_K_M`) | Context / KV | Notes |
-|---|---|---|---|---|
-| **Tiny** | `<3 GB` RAM / budget phone | `Qwen3.5-0.8B` (~650 MB) | `n_ctx=2048`, `q8_0` | Rule router only (0 swap) |
-| **Mobile / Pi** | `3–6 GB` RAM / Pi 4-5 / low battery | `MiniCPM5-1B` (~950 MB) | `n_ctx=4096`, `q8_0` | Native tool calling + MCP style |
-| **Laptop (8 GB)** | `6–12 GB` RAM (e.g. Intel i3/8GB) | `LFM2.5-2.6B` (~1.85 GB) | `n_ctx=4096`, `q8_0` | Hybrid conv+GQA; fast CPU TTFT |
-| **Workstation** | `16 GB+` RAM | `Qwen3.5-4B` / `9B` | `n_ctx=4096`, `q8_0` | Optional `0.8B` router & draft spec-dec |
+```powershell
+# 1. Run unit + integration tests & build release binary
+cargo test --manifest-path rust\Cargo.toml
+cargo build --release --manifest-path rust\Cargo.toml
 
-## Quickstart (Using `uv`)
+# 2. Check hardware tier & setup commands
+.\rust\target\release\iyal-rs.exe hardware
+.\rust\target\release\iyal-rs.exe setup
 
-```bash
-# 1. Install core dependencies and create .venv
-uv sync --extra dev
+# 3. Launch Web UI (or double-click scripts\start_iyal.bat)
+.\rust\target\release\iyal-rs.exe ui --open
 
-# 2. Check your machine's detected tier, physical cores, and recommended model
-uv run iyal hardware
-uv run iyal setup
+# 4. Run with Ollama or llama-server
+ollama pull qwen3.5:0.8b
+.\rust\target\release\iyal-rs.exe --backend ollama --model qwen3.5:0.8b ui --open
 
-# 3. Launch the IYAL Web UI (works on laptop & LAN phone browser)
-uv run iyal --backend mock ui --host 127.0.0.1 --port 8765
-# Or double-click scripts\start_iyal.bat on Windows
-
-# 4. Run one-shot from CLI
-uv run iyal --backend mock run "If room1 temp is above 30C then turn on the fan." --trace
-
-# 5. Ingest local docs/notes and query via SQLite hybrid RAG
-uv run iyal ingest README.md
-uv run iyal --backend mock run "Search my notes for LFM2.5" --trace
-
-# 6. Run the 50-prompt benchmark & pytest suite
-uv run iyal --backend mock bench --out benchmarks/last_report.json
-uv run pytest
+# 5. Run full dataset gen, router training, and 50-prompt benchmark sweep
+powershell -ExecutionPolicy Bypass -File scripts\run_all.ps1
 ```
 
-## Running with Real Local Models
-
-### Option A: Ollama (Easiest on Windows / macOS / Linux)
-```bash
-ollama pull lfm2.5:2.6b        # 8 GB laptop tier
-# or: ollama pull minicpm5:1b  # 4 GB / mobile / Pi tier
-# or: ollama pull qwen3.5:4b   # 16 GB+ tier
-
-uv run edge-ai --backend ollama --model lfm2.5:2.6b chat
-```
-
-### Option B: llama.cpp (`llama-cpp-python` or `llama-server`)
-```bash
-# In-process GGUF with GBNF grammar + q8_0 KV cache + flash attention:
-uv sync --extra llamacpp
-uv run edge-ai --backend llamacpp --model-path ./models/LFM2.5-2.6B-Q4_K_M.gguf chat
-
-# Or connect to llama-server (great for Termux on Android / Raspberry Pi):
-llama-server -m LFM2.5-2.6B-Q4_K_M.gguf -c 4096 -t 2 -ctk q8_0 -ctv q8_0 -fa on --port 8080
-uv run edge-ai --backend llama_server chat
-```
-
-## Fine-Tuning Your Own Tools (LoRA + DPO)
-```bash
-uv run python finetune/generate_dataset.py
-uv run python finetune/train_local_router.py
-# On GPU host / Colab T4 (`finetune/IYAL_Colab_Train_T4.ipynb`):
-uv run python finetune/train_lora_dpo.py --model Qwen/Qwen3.5-0.8B --stage both
-```
-
-## Native Rust Engine (`iyal-rs`, Ultra-Low Latency)
-For maximum speed and minimal RAM overhead (`<1 MB` binary, sub-millisecond routing & RAG):
-```bash
-cd rust
-cargo test
-cargo build --release
-cd ..
-
-.\rust\target\release\iyal-rs.exe bench
-.\rust\target\release\iyal-rs.exe router-bench
-.\rust\target\release\iyal-rs.exe run "If room1 temp is above 30C then turn on the fan." --trace
-.\rust\target\release\iyal-rs.exe --backend ollama --model qwen3.5:0.8b ui
-```
+## GPU Fine-Tuning (Colab T4 / CUDA)
+Upload [finetune/IYAL_Colab_Train_T4.ipynb](file:///w:/small%20llm/finetune/IYAL_Colab_Train_T4.ipynb) to Google Colab (free 16 GB T4 GPU) or run [finetune/train_lora_dpo.py](file:///w:/small%20llm/finetune/train_lora_dpo.py) on a CUDA machine after generating splits via `iyal-rs gen-data`.

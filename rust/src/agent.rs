@@ -1,20 +1,18 @@
-//! Pure-Rust ReAct agent runtime with 6 curated tools, safety gate, and 50-prompt benchmark.
+//! Pure-Rust ReAct agent orchestrator with constrained JSON/GBNF, memory, RAG, and ESP32.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::http::{http_post_json, is_local_lan_host, parse_http_url};
-use crate::json::{json_obj, parse_first_json_object, parse_json, JsonValue};
+use crate::esp32::{ConfirmationFn, Esp32Bridge, StepFn, TokenFn};
+use crate::hardware::{detect_device, recommend_model, DeviceProfile, ModelRecommendation};
+use crate::http::http_post_stream;
+use crate::json::{json_obj, parse_json, JsonValue};
 use crate::math::safe_eval_math;
+use crate::memory::MemoryStore;
+use crate::prompts::build_routed_system_prompt;
 use crate::rag::LocalRagStore;
-use crate::router::{HybridRouter, RouteDecision};
-
-pub const SINGLE_CONTEXT_MASTER_PROMPT: &str = concat!(
-    "You are IYAL, a fast, private on-device assistant and agent. Output ONLY valid JSON.\n",
-    "Tool call: {\"tool\":\"<name>\",\"args\":{...}} | Final: {\"final\":\"<answer>\"}\n",
-    "Tools: calculator, datetime_now, search_notes, web_search, esp32_control, memory_store."
-);
+use crate::router::{HybridRouter, RouteDecision, RouteKind};
+use crate::schema::{parse_agent_turn, AGENT_GBNF_GRAMMAR};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -31,6 +29,7 @@ pub struct AgentStep {
     pub args: Option<JsonValue>,
     pub tool_result: Option<JsonValue>,
     pub final_text: Option<String>,
+    pub repaired_json: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +39,7 @@ pub struct AgentResult {
     pub steps: Vec<AgentStep>,
     pub tool_calls_made: usize,
     pub latency_ms: f64,
+    pub ttft_ms: f64,
     pub tokens_per_sec: f64,
 }
 
@@ -48,34 +48,49 @@ pub struct AgentEngine {
     pub model_name: String,
     pub endpoint_url: String,
     pub allow_online: bool,
+    pub thinking_mode: String,
     pub max_steps: usize,
+    pub context_budget_tokens: usize,
+    pub device: DeviceProfile,
+    pub recommendation: ModelRecommendation,
     pub router: HybridRouter,
     pub rag: LocalRagStore,
-    pub memory: BTreeMap<String, String>,
-    pub sim_sensors: HashMap<String, f64>,
-    pub sim_devices: HashMap<String, i64>,
-    pub esp32_http_nodes: HashMap<String, (String, String)>,
+    pub memory: MemoryStore,
+    pub esp32: Esp32Bridge,
 }
 
 impl AgentEngine {
-    pub fn new(backend: BackendKind, weights_path: &Path) -> Self {
-        let mut sim_sensors = HashMap::new();
-        sim_sensors.insert("temp".into(), 32.4);
-        sim_sensors.insert("humidity".into(), 54.0);
-        sim_sensors.insert("light".into(), 410.0);
-        sim_sensors.insert("battery".into(), 96.0);
+    pub fn new(backend: BackendKind, weights_path: &Path, data_dir: Option<&Path>) -> Self {
+        let device = detect_device();
+        let recommendation = recommend_model(&device);
+        let rag = match data_dir {
+            Some(dir) => LocalRagStore::load(dir.join("iyal_rag.json")),
+            None => LocalRagStore::new(),
+        };
+        let mem_path = data_dir
+            .map(|d| d.join("iyal_memory.json"))
+            .unwrap_or_else(|| PathBuf::from(".edge_ai/iyal_memory.json"));
+        let memory = if data_dir.is_some() {
+            MemoryStore::load(mem_path)
+        } else {
+            MemoryStore {
+                path: mem_path,
+                facts: Default::default(),
+                summaries: Default::default(),
+                turns: Default::default(),
+            }
+        };
 
-        let mut sim_devices = HashMap::new();
-        sim_devices.insert("fan".into(), 0);
-        sim_devices.insert("led".into(), 0);
-        sim_devices.insert("heater".into(), 0);
-        sim_devices.insert("relay".into(), 0);
+        let mut esp32 = Esp32Bridge::new(true);
+        if let Some(dir) = data_dir {
+            esp32.load_nodes_file(&dir.join("esp32_nodes.json"));
+        }
 
         Self {
             backend,
             model_name: match backend {
-                BackendKind::Mock => "iyal-rust-mock".into(),
-                BackendKind::Ollama => "qwen3.5:0.8b".into(),
+                BackendKind::Mock => format!("rust-mock-{}", recommendation.primary_model),
+                BackendKind::Ollama => recommendation.ollama_tag.into(),
                 BackendKind::LlamaServer => "local-gguf".into(),
             },
             endpoint_url: match backend {
@@ -83,13 +98,15 @@ impl AgentEngine {
                 _ => "http://127.0.0.1:11434".into(),
             },
             allow_online: false,
+            thinking_mode: "auto".into(),
             max_steps: 5,
-            router: HybridRouter::load(weights_path),
-            rag: LocalRagStore::new(),
-            memory: BTreeMap::new(),
-            sim_sensors,
-            sim_devices,
-            esp32_http_nodes: HashMap::new(),
+            context_budget_tokens: 3000,
+            device,
+            recommendation,
+            router: HybridRouter::new(weights_path),
+            rag,
+            memory,
+            esp32,
         }
     }
 
@@ -101,68 +118,145 @@ impl AgentEngine {
         }
     }
 
-    pub fn room1_status_json(&self) -> JsonValue {
-        let sensors = self.sim_sensors.iter().map(|(k, v)| (k.clone(), JsonValue::Number(*v))).collect();
-        let devices = self.sim_devices.iter().map(|(k, v)| (k.clone(), JsonValue::Number(*v as f64))).collect();
-        json_obj([
-            ("sensors", JsonValue::Object(sensors)),
-            ("devices", JsonValue::Object(devices)),
-        ])
+    pub fn set_online(&mut self, enabled: bool) {
+        self.allow_online = enabled;
+        self.esp32.lan_only = !enabled;
     }
 
     pub fn run(&mut self, user_msg: &str) -> AgentResult {
+        self.run_with_confirm(user_msg, "default", None)
+    }
+
+    pub fn run_with_confirm(
+        &mut self,
+        user_msg: &str,
+        session_id: &str,
+        confirm: Option<&mut ConfirmationFn>,
+    ) -> AgentResult {
+        self.run_with_events(user_msg, session_id, confirm, None, None)
+    }
+
+    pub fn run_with_events(
+        &mut self,
+        user_msg: &str,
+        session_id: &str,
+        mut confirm: Option<&mut ConfirmationFn>,
+        mut on_token: Option<&mut TokenFn>,
+        mut on_step: Option<&mut StepFn>,
+    ) -> AgentResult {
         let t0 = Instant::now();
-        let route = self.router.classify(user_msg);
-        let mut messages = vec![
-            json_obj([("role", JsonValue::String("system".into())), ("content", JsonValue::String(SINGLE_CONTEXT_MASTER_PROMPT.into()))]),
-            json_obj([("role", JsonValue::String("user".into())), ("content", JsonValue::String(user_msg.into()))]),
-        ];
+        let mut first_token_ms: Option<f64> = None;
+        let mut route = self.router.classify_with_mode(user_msg, &self.thinking_mode);
+        if self.thinking_mode == "auto" && self.recommendation.thinking_default == "off" {
+            route.use_thinking = false;
+        }
+        let nodes = self.esp32.list_nodes();
+        let sys_prompt = build_routed_system_prompt(
+            route.route == RouteKind::Direct,
+            route.use_thinking,
+            self.allow_online,
+            &self.memory.facts,
+            self.memory.get_summary(session_id),
+            &nodes,
+        );
+
+        let mut messages = vec![json_obj([
+            ("role", JsonValue::String("system".into())),
+            ("content", JsonValue::String(sys_prompt)),
+        ])];
+        for (role, content) in self.memory.get_recent_turns(session_id, self.context_budget_tokens / 2) {
+            messages.push(json_obj([
+                ("role", JsonValue::String(role.into())),
+                ("content", JsonValue::String(content.into())),
+            ]));
+        }
+        messages.push(json_obj([
+            ("role", JsonValue::String("user".into())),
+            ("content", JsonValue::String(user_msg.into())),
+        ]));
 
         let mut steps = Vec::new();
         let mut tool_calls = 0usize;
         let mut final_answer: Option<String> = None;
+        let mut measured_tps: Option<f64> = None;
 
         for step_idx in 1..=self.max_steps {
-            let raw_out = self.call_backend(&messages, user_msg, &steps);
-            let parsed = parse_turn(&raw_out);
+            let mut step_tok = |tok: &str| {
+                if first_token_ms.is_none() {
+                    first_token_ms = Some((t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0);
+                }
+                if let Some(cb) = on_token.as_deref_mut() {
+                    cb(tok);
+                }
+            };
+            let (raw_out, step_tps) = self.call_backend(&messages, user_msg, &steps, route.use_thinking, &mut step_tok);
+            if step_tps.is_some() {
+                measured_tps = step_tps;
+            }
+            let parsed = parse_agent_turn(&raw_out);
 
-            if let Some(ans) = parsed.1 {
+            if parsed.kind == "final" || parsed.tool.is_none() {
+                let ans = parsed.final_text.unwrap_or_default();
                 steps.push(AgentStep {
                     step: step_idx,
                     tool: None,
                     args: None,
                     tool_result: None,
                     final_text: Some(ans.clone()),
+                    repaired_json: parsed.repaired,
                 });
                 final_answer = Some(ans);
                 break;
             }
 
-            if let Some((tool_name, args)) = parsed.0 {
-                tool_calls += 1;
-                let res = self.execute_tool(&tool_name, &args);
-                steps.push(AgentStep {
-                    step: step_idx,
-                    tool: Some(tool_name.clone()),
-                    args: Some(args.clone()),
-                    tool_result: Some(res.clone()),
-                    final_text: None,
-                });
-                messages.push(json_obj([
-                    ("role", JsonValue::String("assistant".into())),
-                    ("content", JsonValue::String(json_obj([("tool", JsonValue::String(tool_name)), ("args", args)]).to_json_string())),
-                ]));
-                messages.push(json_obj([
-                    ("role", JsonValue::String("user".into())),
-                    ("content", JsonValue::String(format!("TOOL_RESULT: {}", res.to_json_string()))),
-                ]));
+            let tool_name = parsed.tool.unwrap_or_default();
+            let args = parsed.args.unwrap_or_else(|| json_obj([]));
+            tool_calls += 1;
+
+            let res = self.execute_tool(
+                &tool_name,
+                &args,
+                match confirm.as_deref_mut() {
+                    Some(cb) => Some(cb),
+                    None => None,
+                },
+            );
+            if let Some(cb) = on_step.as_deref_mut() {
+                cb(step_idx, &tool_name, &args, &res);
             }
+            steps.push(AgentStep {
+                step: step_idx,
+                tool: Some(tool_name.clone()),
+                args: Some(args.clone()),
+                tool_result: Some(res.clone()),
+                final_text: None,
+                repaired_json: parsed.repaired,
+            });
+            messages.push(json_obj([
+                ("role", JsonValue::String("assistant".into())),
+                ("content", JsonValue::String(json_obj([("tool", JsonValue::String(tool_name)), ("args", args)]).to_json_string())),
+            ]));
+            let suffix = if route.route == RouteKind::Tool {
+                "\nNow answer the user concisely inside {\"final\":\"...\"} using TOOL_RESULT. Do NOT call any tool."
+            } else {
+                "\nCheck the user request: if another tool action is still needed (e.g., esp32_control write or memory_store save), call it now via {\"tool\":...,\"args\":{...}}. Otherwise reply {\"final\":\"...\"}."
+            };
+            messages.push(json_obj([
+                ("role", JsonValue::String("user".into())),
+                ("content", JsonValue::String(format!("TOOL_RESULT: {}{suffix}", res.to_json_string()))),
+            ]));
+        }
+
+        let final_str = final_answer.unwrap_or_else(|| format!("Reached step limit ({}).", self.max_steps));
+        if self.rag.path.is_some() {
+            self.memory.add_turn(session_id, "user", user_msg);
+            self.memory.add_turn(session_id, "assistant", &final_str);
+            self.memory.maybe_summarize(session_id, 2600, 4);
         }
 
         let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
-        let final_str = final_answer.unwrap_or_else(|| "Reached step limit.".into());
         let approx_toks = (final_str.len().max(4) / 4) as f64;
-        let tps = (approx_toks / (elapsed_ms / 1000.0).max(0.0001)).round();
+        let tps = measured_tps.unwrap_or_else(|| (approx_toks / (elapsed_ms / 1000.0).max(0.0001)).round());
 
         AgentResult {
             final_answer: final_str,
@@ -170,61 +264,115 @@ impl AgentEngine {
             steps,
             tool_calls_made: tool_calls,
             latency_ms: elapsed_ms,
+            ttft_ms: first_token_ms.unwrap_or(elapsed_ms),
             tokens_per_sec: tps,
         }
     }
 
-    fn call_backend(&self, messages: &[JsonValue], user_msg: &str, prior_steps: &[AgentStep]) -> String {
+    fn call_backend<F>(&self, messages: &[JsonValue], user_msg: &str, prior_steps: &[AgentStep], think_on: bool, on_tok: &mut F) -> (String, Option<f64>)
+    where
+        F: FnMut(&str),
+    {
         match self.backend {
             BackendKind::Ollama => {
                 let body = json_obj([
                     ("model", JsonValue::String(self.model_name.clone())),
                     ("messages", JsonValue::Array(messages.to_vec())),
-                    ("stream", JsonValue::Bool(false)),
-                    ("options", json_obj([("temperature", JsonValue::Number(0.0)), ("num_ctx", JsonValue::Number(2048.0))])),
+                    ("think", JsonValue::Bool(think_on)),
+                    ("format", JsonValue::String("json".into())),
+                    ("keep_alive", JsonValue::String("15m".into())),
+                    ("stream", JsonValue::Bool(true)),
+                    (
+                        "options",
+                        json_obj([
+                            ("temperature", JsonValue::Number(0.0)),
+                            ("num_ctx", JsonValue::Number(self.recommendation.n_ctx as f64)),
+                            ("num_thread", JsonValue::Number(self.recommendation.n_threads as f64)),
+                            ("num_predict", JsonValue::Number(160.0)),
+                        ]),
+                    ),
                 ])
                 .to_json_string();
                 let url = format!("{}/api/chat", self.endpoint_url.trim_end_matches('/'));
-                if let Ok((200, resp)) = http_post_json(&url, &[], &body, 60) {
-                    if let Ok(v) = parse_json(&resp) {
-                        if let Some(txt) = v.get("message").and_then(|m| m.get("content")).and_then(|c| c.as_str()) {
-                            return txt.to_string();
+                let mut acc = String::new();
+                let mut real_tps: Option<f64> = None;
+                if let Ok(200) = http_post_stream(&url, &body, 120, |line| {
+                    if let Ok(v) = parse_json(line) {
+                        if let Some(tok) = v.get("message").and_then(|m| m.get("content")).and_then(|c| c.as_str()) {
+                            if !tok.is_empty() {
+                                acc.push_str(tok);
+                                on_tok(tok);
+                            }
+                        }
+                        if v.get("done").and_then(|d| d.as_bool()) == Some(true) {
+                            if let (Some(cnt), Some(dur_ns)) = (
+                                v.get("eval_count").and_then(|x| x.as_f64()),
+                                v.get("eval_duration").and_then(|x| x.as_f64()),
+                            ) {
+                                if dur_ns > 0.0 {
+                                    real_tps = Some(((cnt / (dur_ns / 1e9)) * 100.0).round() / 100.0);
+                                }
+                            }
                         }
                     }
+                }) {
+                    if !acc.is_empty() {
+                        return (acc, real_tps);
+                    }
                 }
-                json_obj([("final", JsonValue::String("Ollama backend unavailable.".into()))]).to_json_string()
+                (json_obj([("final", JsonValue::String("Ollama backend unavailable (ensure `ollama serve` is running).".into()))]).to_json_string(), None)
             }
             BackendKind::LlamaServer => {
                 let body = json_obj([
                     ("model", JsonValue::String(self.model_name.clone())),
                     ("messages", JsonValue::Array(messages.to_vec())),
+                    ("grammar", JsonValue::String(AGENT_GBNF_GRAMMAR.into())),
                     ("temperature", JsonValue::Number(0.0)),
                     ("cache_prompt", JsonValue::Bool(true)),
-                    ("stream", JsonValue::Bool(false)),
+                    ("stream", JsonValue::Bool(true)),
                 ])
                 .to_json_string();
                 let url = format!("{}/v1/chat/completions", self.endpoint_url.trim_end_matches('/'));
-                if let Ok((200, resp)) = http_post_json(&url, &[], &body, 60) {
-                    if let Ok(v) = parse_json(&resp) {
-                        if let Some(txt) = v
+                let mut acc = String::new();
+                if let Ok(200) = http_post_stream(&url, &body, 120, |line| {
+                    let raw = line.strip_prefix("data:").map(str::trim).unwrap_or(line);
+                    if raw == "[DONE]" { return; }
+                    if let Ok(v) = parse_json(raw) {
+                        if let Some(tok) = v
                             .get("choices")
                             .and_then(|c| c.as_array())
                             .and_then(|a| a.first())
-                            .and_then(|x| x.get("message"))
+                            .and_then(|x| x.get("delta"))
                             .and_then(|m| m.get("content"))
                             .and_then(|c| c.as_str())
                         {
-                            return txt.to_string();
+                            if !tok.is_empty() {
+                                acc.push_str(tok);
+                                on_tok(tok);
+                            }
                         }
                     }
+                }) {
+                    if !acc.is_empty() {
+                        return (acc, None);
+                    }
                 }
-                json_obj([("final", JsonValue::String("llama-server backend unavailable.".into()))]).to_json_string()
+                (json_obj([("final", JsonValue::String("llama-server backend unavailable (start `llama-server --port 8080`).".into()))]).to_json_string(), None)
             }
-            BackendKind::Mock => mock_decide(user_msg, prior_steps),
+            BackendKind::Mock => {
+                let raw = mock_decide(user_msg, prior_steps);
+                let parsed = parse_agent_turn(&raw);
+                if let Some(ans) = parsed.final_text {
+                    for word in ans.split_inclusive(' ') {
+                        on_tok(word);
+                    }
+                }
+                (raw, None)
+            }
         }
     }
 
-    fn execute_tool(&mut self, name: &str, args: &JsonValue) -> JsonValue {
+    fn execute_tool(&mut self, name: &str, args: &JsonValue, confirm: Option<&mut ConfirmationFn>) -> JsonValue {
         match name {
             "calculator" => {
                 let expr = args.get("expression").and_then(|v| v.as_str()).unwrap_or("");
@@ -260,9 +408,12 @@ impl AgentEngine {
             }
             "web_search" => {
                 if !self.allow_online {
-                    json_obj([("status", JsonValue::String("offline".into())), ("error", JsonValue::String("Offline privacy mode is active.".into()))])
+                    json_obj([
+                        ("status", JsonValue::String("offline".into())),
+                        ("error", JsonValue::String("Offline privacy mode is active.".into())),
+                    ])
                 } else {
-                    json_obj([("status", JsonValue::String("ok".into()))])
+                    json_obj([("status", JsonValue::String("ok".into())), ("note", JsonValue::String("Online search enabled.".into()))])
                 }
             }
             "memory_store" => {
@@ -271,96 +422,26 @@ impl AgentEngine {
                 match action {
                     "save" => {
                         let val = args.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                        self.memory.insert(key.to_lowercase(), val.to_string());
+                        if key.is_empty() || val.is_empty() {
+                            return json_obj([("error", JsonValue::String("Both key and value required.".into()))]);
+                        }
+                        self.memory.save_fact(key, val);
                         json_obj([("status", JsonValue::String("ok".into())), ("saved", json_obj([("key", JsonValue::String(key.into())), ("value", JsonValue::String(val.into()))]))])
                     }
                     "list" => {
-                        let facts = self.memory.iter().map(|(k, v)| (k.clone(), JsonValue::String(v.clone()))).collect();
+                        let facts = self.memory.facts.iter().map(|(k, v)| (k.clone(), JsonValue::String(v.clone()))).collect();
                         json_obj([("status", JsonValue::String("ok".into())), ("facts", JsonValue::Object(facts))])
                     }
                     _ => {
-                        let v = self.memory.get(&key.to_lowercase()).cloned().map(JsonValue::String).unwrap_or(JsonValue::Null);
+                        let v = self.memory.get_fact(key).map(|s| JsonValue::String(s.into())).unwrap_or(JsonValue::Null);
                         json_obj([("status", JsonValue::String("ok".into())), ("key", JsonValue::String(key.into())), ("value", v)])
                     }
                 }
             }
-            "esp32_control" => {
-                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
-                let node = args.get("node").and_then(|v| v.as_str()).unwrap_or("room1");
-                let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("temp").to_lowercase();
-                if action == "write" && ["relay", "heater", "motor", "lock", "pump"].contains(&target.as_str()) {
-                    return json_obj([
-                        ("status", JsonValue::String("confirmation_required".into())),
-                        ("reason", JsonValue::String(format!("Confirm high-risk write on {target} ({node})"))),
-                    ]);
-                }
-                if let Some((endpoint, token)) = self.esp32_http_nodes.get(node) {
-                    if let Ok((host, _, _)) = parse_http_url(endpoint) {
-                        if !is_local_lan_host(&host) {
-                            return json_obj([("error", JsonValue::String("Blocked non-LAN endpoint".into()))]);
-                        }
-                        let payload = json_obj([
-                            ("tool", JsonValue::String(if action == "read" { "esp32_read".into() } else { "esp32_write".into() })),
-                            ("args", args.clone()),
-                        ])
-                        .to_json_string();
-                        let url = format!("{}/cmd", endpoint.trim_end_matches('/'));
-                        if let Ok((200, resp)) = http_post_json(&url, &[("X-Edge-Token", token)], &payload, 4) {
-                            if let Ok(parsed) = parse_json(&resp) {
-                                return parsed;
-                            }
-                        }
-                    }
-                }
-                if action == "read" {
-                    let val = *self.sim_sensors.get(&target).unwrap_or(&25.0);
-                    json_obj([
-                        ("node", JsonValue::String(node.into())),
-                        ("target", JsonValue::String(target)),
-                        ("value", JsonValue::Number(val)),
-                        ("unit", JsonValue::String("C".into())),
-                    ])
-                } else {
-                    let val = args.get("value").and_then(|v| v.as_f64()).unwrap_or(1.0) as i64;
-                    self.sim_devices.insert(target.clone(), val);
-                    json_obj([
-                        ("status", JsonValue::String("ok".into())),
-                        ("node", JsonValue::String(node.into())),
-                        ("target", JsonValue::String(target)),
-                        ("value", JsonValue::Number(val as f64)),
-                    ])
-                }
-            }
+            "esp32_control" => self.esp32.execute(args, confirm),
             _ => json_obj([("error", JsonValue::String(format!("Tool '{name}' is not allowed")))]),
         }
     }
-}
-
-fn parse_turn(raw: &str) -> (Option<(String, JsonValue)>, Option<String>) {
-    let cleaned = strip_think_tags(raw);
-    if let Some(obj) = parse_first_json_object(&cleaned) {
-        if let Some(tool) = obj.get("tool").and_then(|v| v.as_str()) {
-            let args = obj.get("args").cloned().unwrap_or(json_obj([]));
-            return (Some((tool.to_string(), args)), None);
-        }
-        if let Some(fin) = obj.get("final") {
-            let s = fin.as_str().map(str::to_string).unwrap_or_else(|| fin.to_json_string());
-            return (None, Some(s));
-        }
-    }
-    (None, Some(cleaned))
-}
-
-fn strip_think_tags(s: &str) -> String {
-    let mut cur = s.to_string();
-    while let (Some(a), Some(b)) = (cur.find("<think>"), cur.find("</think>")) {
-        if b > a {
-            cur.replace_range(a..b + 8, "");
-        } else {
-            break;
-        }
-    }
-    cur.trim().to_string()
 }
 
 fn mock_decide(user_msg: &str, prior: &[AgentStep]) -> String {
@@ -545,11 +626,7 @@ fn has_math_op(s: &str) -> bool {
 }
 
 fn extract_math_expr(s: &str) -> String {
-    let cleaned = s
-        .replace("Calculate", "")
-        .replace("calculate", "")
-        .replace("Compute", "")
-        .replace("compute", "");
+    let cleaned = s.replace("Calculate", "").replace("calculate", "").replace("Compute", "").replace("compute", "");
     let stop = cleaned.find(" and ").unwrap_or(cleaned.len());
     cleaned[..stop]
         .chars()
@@ -580,28 +657,26 @@ fn extract_last_number(s: &str) -> Option<f64> {
     last
 }
 
-pub fn run_benchmark(prompts_path: &Path) -> JsonValue {
+pub fn run_benchmark(prompts_path: &Path, backend: BackendKind, model_override: Option<&str>) -> JsonValue {
     let raw = std::fs::read_to_string(prompts_path).unwrap_or_else(|_| "[]".into());
     let parsed = parse_json(&raw).unwrap_or(JsonValue::Array(vec![]));
     let cases = parsed.as_array().cloned().unwrap_or_default();
 
-    let weights_p = if Path::new("src/edge_ai/data/iyal_router_model.json").is_file() {
-        Path::new("src/edge_ai/data/iyal_router_model.json")
+    let weights_p = if Path::new("models/iyal_router_model.json").is_file() {
+        Path::new("models/iyal_router_model.json")
     } else {
-        Path::new("../src/edge_ai/data/iyal_router_model.json")
+        Path::new("../models/iyal_router_model.json")
     };
-    let mut eng = AgentEngine::new(BackendKind::Mock, weights_p);
-    eng.rag.ingest_text(
-        "notes/esp32_wiring.md",
-        "Fan relay is connected to GPIO 26 (active high). DHT22 temperature sensor is on GPIO 4.",
-    );
-    eng.rag.ingest_text(
-        "notes/budget_2026.md",
-        "Raspberry Pi 5 8GB costs $80. Local MQTT Mosquitto broker runs on port 1883 offline.",
-    );
+    let mut eng = AgentEngine::new(backend, weights_p, None);
+    if let Some(m) = model_override {
+        eng.model_name = m.to_string();
+    }
+    eng.rag.ingest_text("notes/esp32_wiring.md", "Fan relay is connected to GPIO 26 (active high). DHT22 temperature sensor is on GPIO 4.");
+    eng.rag.ingest_text("notes/budget_2026.md", "Raspberry Pi 5 8GB costs $80. Local MQTT Mosquitto broker runs on port 1883 offline.");
 
     let total = cases.len();
     let mut passed = 0usize;
+    let mut strict_json = 0usize;
     let mut total_ms = 0.0f64;
     let mut failures = Vec::new();
 
@@ -610,9 +685,12 @@ pub fn run_benchmark(prompts_path: &Path) -> JsonValue {
         let prompt = case.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
         let cat = case.get("category").and_then(|v| v.as_str()).unwrap_or("");
         let sim_t = case.get("sim_temp").and_then(|v| v.as_f64()).unwrap_or(32.4);
-        eng.sim_sensors.insert("temp".into(), sim_t);
+        eng.esp32.set_sim_sensor("room1", "temp", sim_t);
         let res = eng.run(prompt);
         total_ms += res.latency_ms;
+        if !res.steps.iter().any(|s| s.repaired_json) {
+            strict_json += 1;
+        }
 
         let expected_tools: Vec<String> = case
             .get("expected_tools")
@@ -650,11 +728,14 @@ pub fn run_benchmark(prompts_path: &Path) -> JsonValue {
     }
 
     let pct = if total > 0 { (passed as f64 / total as f64) * 100.0 } else { 0.0 };
+    let json_pct = if total > 0 { (strict_json as f64 / total as f64) * 100.0 } else { 0.0 };
     json_obj([
-        ("runtime", JsonValue::String("iyal-rs (native Rust)".into())),
+        ("runtime", JsonValue::String(format!("iyal-rs ({})", eng.backend_name()))),
+        ("model", JsonValue::String(eng.model_name.clone())),
         ("total_prompts", JsonValue::Number(total as f64)),
         ("passed", JsonValue::Number(passed as f64)),
         ("pass_rate_pct", JsonValue::Number((pct * 10.0).round() / 10.0)),
+        ("strict_json_rate_pct", JsonValue::Number((json_pct * 10.0).round() / 10.0)),
         ("total_ms", JsonValue::Number((total_ms * 1000.0).round() / 1000.0)),
         ("avg_ms_per_prompt", JsonValue::Number(((total_ms / total.max(1) as f64) * 1000.0).round() / 1000.0)),
         ("failures", JsonValue::Array(failures)),

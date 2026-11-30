@@ -22,7 +22,13 @@ from pathlib import Path
 
 import psutil
 
-from edge_ai.prompts import SINGLE_CONTEXT_MASTER_PROMPT
+SINGLE_CONTEXT_MASTER_PROMPT = (
+    "You are IYAL, a fast, private on-device assistant and agent running on phone, laptop, Raspberry Pi, "
+    "or controlling ESP32 nodes. Think silently; output ONLY valid JSON.\n"
+    'Tools: calculator(expression), datetime_now(timezone), search_notes(query, top_k), '
+    'web_search(query), esp32_control(action, node, target, value), memory_store(action, key, value).\n'
+    'Format: {"tool":"<name>","args":{...}} or {"final":"<answer>"}'
+)
 
 
 def check_training_hardware(force_cpu: bool = False) -> bool:

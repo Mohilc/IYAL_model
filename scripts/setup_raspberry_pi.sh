@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Raspberry Pi 4/5 brain + offline Mosquitto MQTT broker setup for IYAL
+# Raspberry Pi 4/5 brain + offline Mosquitto MQTT + pure-Rust IYAL setup
 sudo apt-get update
-sudo apt-get install -y python3-venv python3-pip git cmake build-essential mosquitto mosquitto-clients
-
+sudo apt-get install -y git cmake build-essential curl mosquitto mosquitto-clients
 sudo systemctl enable --now mosquitto
+
+if ! command -v cargo >/dev/null 2>&1; then
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+  source "$HOME/.cargo/env"
+fi
 
 if [ ! -d "$HOME/llama.cpp" ]; then
   git clone --depth 1 https://github.com/ggml-org/llama.cpp "$HOME/llama.cpp"
@@ -13,9 +17,7 @@ if [ ! -d "$HOME/llama.cpp" ]; then
   cmake --build "$HOME/llama.cpp/build" -j"$(nproc)" --target llama-server
 fi
 
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[mqtt]"
+cargo build --release --manifest-path rust/Cargo.toml
 
-echo "Run IYAL with LAN phone access + offline MQTT ESP32 control:"
-echo "  iyal --backend llama_server ui --host 0.0.0.0 --port 8765"
+echo "Run pure-Rust IYAL with LAN phone access:"
+echo "  ./rust/target/release/iyal-rs --backend llama_server ui --host 0.0.0.0 --port 8765"

@@ -1,7 +1,9 @@
-//! Pure-Rust local hybrid RAG (L2-normalized trigram/word vector + lexical overlap).
+//! Persistent Pure-Rust local hybrid RAG (L2-normalized trigram/word vector + lexical overlap).
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use crate::json::{json_obj, parse_json, JsonValue};
 
 const EMBED_DIM: usize = 256;
 
@@ -81,18 +83,66 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
 }
 
 pub struct LocalRagStore {
+    pub path: Option<PathBuf>,
     pub chunks: Vec<RagChunk>,
 }
 
 impl LocalRagStore {
     pub fn new() -> Self {
-        Self { chunks: Vec::new() }
+        Self { path: None, chunks: Vec::new() }
+    }
+
+    pub fn load(path: PathBuf) -> Self {
+        let mut store = Self { path: Some(path.clone()), chunks: Vec::new() };
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(v) = parse_json(&raw) {
+                if let Some(arr) = v.get("chunks").and_then(|x| x.as_array()) {
+                    for item in arr {
+                        let source = item.get("source").and_then(|x| x.as_str()).unwrap_or("");
+                        let content = item.get("content").and_then(|x| x.as_str()).unwrap_or("");
+                        if !content.is_empty() {
+                            store.push_chunk(source, content);
+                        }
+                    }
+                }
+            }
+        }
+        store
+    }
+
+    fn persist(&self) {
+        let Some(path) = &self.path else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let arr: Vec<JsonValue> = self
+            .chunks
+            .iter()
+            .map(|c| json_obj([("source", JsonValue::String(c.source.clone())), ("content", JsonValue::String(c.content.clone()))]))
+            .collect();
+        let root = json_obj([("chunks", JsonValue::Array(arr))]);
+        let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+        if std::fs::write(&tmp, root.to_json_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
+    fn push_chunk(&mut self, source: &str, content: &str) {
+        let embedding = hash_trigram_embed(content);
+        let tokens: HashSet<String> = tokenize_content(content).into_iter().collect();
+        self.chunks.push(RagChunk {
+            source: source.to_string(),
+            content: content.to_string(),
+            embedding,
+            tokens,
+        });
     }
 
     pub fn ingest_text(&mut self, source: &str, content: &str) -> usize {
         self.chunks.retain(|c| c.source != source);
         let trimmed = content.trim();
         if trimmed.is_empty() {
+            self.persist();
             return 0;
         }
         let mut added = 0;
@@ -105,14 +155,7 @@ impl LocalRagStore {
             let slice: String = chars[start..end].iter().collect();
             let clean = slice.trim().to_string();
             if !clean.is_empty() {
-                let embedding = hash_trigram_embed(&clean);
-                let tokens: HashSet<String> = tokenize_content(&clean).into_iter().collect();
-                self.chunks.push(RagChunk {
-                    source: source.to_string(),
-                    content: clean,
-                    embedding,
-                    tokens,
-                });
+                self.push_chunk(source, &clean);
                 added += 1;
             }
             if end >= chars.len() {
@@ -120,15 +163,27 @@ impl LocalRagStore {
             }
             start += step;
         }
+        self.persist();
         added
     }
 
-    #[allow(dead_code)]
-    pub fn ingest_file(&mut self, path: &Path) -> usize {
-        if let Ok(txt) = std::fs::read_to_string(path) {
-            return self.ingest_text(&path.to_string_lossy(), &txt);
+    pub fn ingest_path(&mut self, path: &Path) -> usize {
+        let mut total = 0;
+        if path.is_file() {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+            if ["txt", "md", "markdown", "json", "csv", "py", "rs", "ino"].contains(&ext.as_str()) {
+                if let Ok(txt) = std::fs::read_to_string(path) {
+                    total += self.ingest_text(&path.to_string_lossy(), &txt);
+                }
+            }
+        } else if path.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for ent in entries.flatten() {
+                    total += self.ingest_path(&ent.path());
+                }
+            }
         }
-        0
+        total
     }
 
     pub fn search(&self, query: &str, top_k: usize) -> Vec<RagHit> {

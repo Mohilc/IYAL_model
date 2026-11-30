@@ -1,7 +1,8 @@
-//! Ultra-fast hybrid router loading trained TF-IDF softmax weights from Python export.
+//! Ultra-fast hybrid router with zero-parse binary weight loading (`IYALR1`) + JSON fallback.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::json::{parse_json, JsonValue};
 
@@ -31,6 +32,7 @@ pub struct RouteDecision {
     pub reason: String,
 }
 
+#[derive(Debug, Clone)]
 pub struct SparseSoftmaxModel {
     pub classes: Vec<String>,
     pub idf: HashMap<String, f64>,
@@ -40,20 +42,20 @@ pub struct SparseSoftmaxModel {
 
 impl SparseSoftmaxModel {
     pub fn from_json(v: &JsonValue) -> Result<Self, String> {
-        let classes = v
+        let classes: Vec<String> = v
             .get("classes")
             .and_then(|x| x.as_array())
             .ok_or("Missing classes")?
             .iter()
             .filter_map(|x| x.as_str().map(str::to_string))
-            .collect::<Vec<_>>();
-        let bias = v
+            .collect();
+        let bias: Vec<f64> = v
             .get("bias")
             .and_then(|x| x.as_array())
             .ok_or("Missing bias")?
             .iter()
             .filter_map(|x| x.as_f64())
-            .collect::<Vec<_>>();
+            .collect();
 
         let mut idf = HashMap::new();
         if let Some(obj) = v.get("idf").and_then(|x| x.as_object()) {
@@ -87,8 +89,7 @@ impl SparseSoftmaxModel {
         let mut sq_norm = 0.0;
         for (feat, cnt) in &counts {
             if let Some(&idf_val) = self.idf.get(feat) {
-                let tf = 1.0 + (*cnt as f64).ln();
-                let v = tf * idf_val;
+                let v = (1.0 + (*cnt as f64).ln()) * idf_val;
                 sq_norm += v * v;
                 vec.push((feat.as_str(), v));
             }
@@ -157,30 +158,110 @@ pub fn extract_ngrams(text: &str) -> Vec<String> {
     feats
 }
 
+fn read_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
+    if *pos + 4 > bytes.len() { return None; }
+    let v = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().ok()?);
+    *pos += 4;
+    Some(v)
+}
+
+fn read_f64(bytes: &[u8], pos: &mut usize) -> Option<f64> {
+    if *pos + 8 > bytes.len() { return None; }
+    let v = f64::from_le_bytes(bytes[*pos..*pos + 8].try_into().ok()?);
+    *pos += 8;
+    Some(v)
+}
+
+fn read_model_bin(bytes: &[u8], pos: &mut usize) -> Option<SparseSoftmaxModel> {
+    let n_cls = read_u32(bytes, pos)? as usize;
+    let mut classes = Vec::with_capacity(n_cls);
+    for _ in 0..n_cls {
+        let len = read_u32(bytes, pos)? as usize;
+        if *pos + len > bytes.len() { return None; }
+        classes.push(std::str::from_utf8(&bytes[*pos..*pos + len]).ok()?.to_string());
+        *pos += len;
+    }
+    let mut bias = Vec::with_capacity(n_cls);
+    for _ in 0..n_cls {
+        bias.push(read_f64(bytes, pos)?);
+    }
+    let n_w = read_u32(bytes, pos)? as usize;
+    let mut idf = HashMap::with_capacity(n_w);
+    let mut weights = HashMap::with_capacity(n_w);
+    for _ in 0..n_w {
+        let flen = read_u32(bytes, pos)? as usize;
+        if *pos + flen > bytes.len() { return None; }
+        let feat = std::str::from_utf8(&bytes[*pos..*pos + flen]).ok()?.to_string();
+        *pos += flen;
+        let idf_v = read_f64(bytes, pos)?;
+        let mut w_vec = Vec::with_capacity(n_cls);
+        for _ in 0..n_cls {
+            w_vec.push(read_f64(bytes, pos)?);
+        }
+        idf.insert(feat.clone(), idf_v);
+        weights.insert(feat, w_vec);
+    }
+    Some(SparseSoftmaxModel { classes, idf, weights, bias })
+}
+
+pub fn load_binary_bundle(path: &Path) -> Option<(SparseSoftmaxModel, SparseSoftmaxModel)> {
+    let bytes = std::fs::read(path).ok()?;
+    if !bytes.starts_with(b"IYALR1") {
+        return None;
+    }
+    let mut pos = 6usize;
+    let rm = read_model_bin(&bytes, &mut pos)?;
+    let tm = read_model_bin(&bytes, &mut pos)?;
+    Some((rm, tm))
+}
+
 #[allow(dead_code)]
 pub struct HybridRouter {
-    pub route_model: Option<SparseSoftmaxModel>,
-    pub tool_model: Option<SparseSoftmaxModel>,
+    pub route_model: OnceLock<Option<SparseSoftmaxModel>>,
+    pub tool_model: OnceLock<Option<SparseSoftmaxModel>>,
+    pub weights_json_path: PathBuf,
+    pub weights_bin_path: PathBuf,
 }
 
 impl HybridRouter {
-    pub fn load(weights_path: &Path) -> Self {
-        if let Ok(raw) = std::fs::read_to_string(weights_path) {
-            if let Ok(v) = parse_json(&raw) {
-                let route_model = v.get("route_classifier").and_then(|c| SparseSoftmaxModel::from_json(c).ok());
-                let tool_model = v.get("tool_classifier").and_then(|c| SparseSoftmaxModel::from_json(c).ok());
-                return Self { route_model, tool_model };
-            }
+    pub fn new(weights_json_path: &Path) -> Self {
+        let weights_bin_path = weights_json_path.with_extension("bin");
+        Self {
+            route_model: OnceLock::new(),
+            tool_model: OnceLock::new(),
+            weights_json_path: weights_json_path.to_path_buf(),
+            weights_bin_path,
         }
-        Self { route_model: None, tool_model: None }
+    }
+
+    fn get_route_model(&self) -> Option<&SparseSoftmaxModel> {
+        self.route_model
+            .get_or_init(|| {
+                if let Some((rm, _)) = load_binary_bundle(&self.weights_bin_path) {
+                    return Some(rm);
+                }
+                let raw = std::fs::read_to_string(&self.weights_json_path).ok()?;
+                let v = parse_json(&raw).ok()?;
+                v.get("route_classifier").and_then(|c| SparseSoftmaxModel::from_json(c).ok())
+            })
+            .as_ref()
+    }
+
+    pub fn classify_with_mode(&self, user_msg: &str, thinking_mode: &str) -> RouteDecision {
+        let mut dec = self.classify(user_msg);
+        dec.use_thinking = match thinking_mode {
+            "on" => true,
+            "off" => false,
+            _ => dec.route == RouteKind::Complex,
+        };
+        dec
     }
 
     pub fn classify(&self, user_msg: &str) -> RouteDecision {
         let trimmed = user_msg.trim();
         let lower = trimmed.to_lowercase();
-
-        // Strip polite prefixes before checking direct explanation/translation verbs
         let stripped = strip_polite_prefix(&lower);
+
         let is_complex_kw = (lower.contains("if ") && (lower.contains("then") || lower.contains("turn") || lower.contains("set") || lower.contains("switch")))
             || lower.contains(" and save")
             || lower.contains(" and remember")
@@ -218,7 +299,7 @@ impl HybridRouter {
             };
         }
 
-        if let Some(rm) = &self.route_model {
+        if let Some(rm) = self.get_route_model() {
             let (lbl, conf) = rm.predict(trimmed);
             if conf >= 0.55 {
                 let rk = match lbl.as_str() {
