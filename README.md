@@ -77,6 +77,21 @@ uv run edge-ai --backend llama_server chat
 ## Fine-Tuning Your Own Tools (LoRA + DPO)
 ```bash
 uv run python finetune/generate_dataset.py
-# On GPU host with `uv sync --extra finetune`:
-uv run python finetune/train_lora_dpo.py --model openbmb/MiniCPM5-1B --stage both
+uv run python finetune/train_local_router.py
+# On GPU host / Colab T4 (`finetune/IYAL_Colab_Train_T4.ipynb`):
+uv run python finetune/train_lora_dpo.py --model Qwen/Qwen3.5-0.8B --stage both
+```
+
+## Native Rust Engine (`iyal-rs`, Ultra-Low Latency)
+For maximum speed and minimal RAM overhead (`<1 MB` binary, sub-millisecond routing & RAG):
+```bash
+cd rust
+cargo test
+cargo build --release
+cd ..
+
+.\rust\target\release\iyal-rs.exe bench
+.\rust\target\release\iyal-rs.exe router-bench
+.\rust\target\release\iyal-rs.exe run "If room1 temp is above 30C then turn on the fan." --trace
+.\rust\target\release\iyal-rs.exe --backend ollama --model qwen3.5:0.8b ui
 ```

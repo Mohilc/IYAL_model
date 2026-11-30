@@ -133,7 +133,8 @@ class EdgeAgent:
 
         steps: list[AgentStep] = []
         final_answer: str | None = None
-        max_iters = 1 if route.route == "DIRECT" else max(1, self.config.max_steps)
+        # Allow up to max_steps even if router guessed DIRECT, in case the LLM still calls a tool.
+        max_iters = max(1, self.config.max_steps)
 
         for step_idx in range(1, max_iters + 1):
             temp = self.config.chat_temperature if route.route == "DIRECT" else self.config.temperature

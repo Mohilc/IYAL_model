@@ -151,6 +151,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ui = sub.add_parser("ui", help="Start the local IYAL web UI & SSE streaming server")
     p_ui.add_argument("--host", default="127.0.0.1", help="Bind address (use 0.0.0.0 for phone LAN access)")
     p_ui.add_argument("--port", type=int, default=8765)
+    p_ui.add_argument("--open", action="store_true", help="Open browser after server binds")
 
     sub.add_parser("setup", help="Print exact Ollama & llama.cpp setup commands for this device")
 
@@ -178,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
             thinking_mode=args.think,
             data_dir=Path(args.data_dir),
         )
-        serve_ui(cfg, host=args.host, port=args.port)
+        serve_ui(cfg, host=args.host, port=args.port, open_browser=bool(args.open))
         return 0
     if args.command == "prompt":
         print(SINGLE_CONTEXT_MASTER_PROMPT)

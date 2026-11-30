@@ -10,3 +10,4 @@ benchmarks/*_report.json
 *.egg-info/
 dist/
 build/
+rust/target/

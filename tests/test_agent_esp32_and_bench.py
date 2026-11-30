@@ -27,9 +27,16 @@ def test_agent_multistep_esp32_conditional_and_memory(tmp_path: Path) -> None:
     assert "33.5" in res.final_answer
     assert agent.esp32.get_sim_state("room1")["devices"]["fan"] == 1
 
-    # Memory save & recall across turns
+    # Memory save & recall across turns + IANA timezone lookup
     agent.run("Remember that my name is Mohil.", session_id="s_mem")
     assert agent.memory.get_fact("user_name") == "Mohil"
+    recall = agent.run("What is my name?", session_id="s_mem")
+    assert recall.route.route == "TOOL"
+    assert "Mohil" in recall.final_answer
+
+    tz_res = agent.run("What is the current time in Asia/Kolkata?", session_id="s_tz")
+    assert tz_res.route.route == "TOOL"
+    assert "Asia/Kolkata" in tz_res.final_answer
 
 
 def test_esp32_http_bridge_real_server(tmp_path: Path) -> None:

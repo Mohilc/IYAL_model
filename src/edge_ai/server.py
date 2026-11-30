@@ -6,6 +6,7 @@ import json
 import queue
 import threading
 import uuid
+import webbrowser
 from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -271,11 +272,21 @@ def create_server(
     return ThreadingHTTPServer((host, port), handler_cls)
 
 
-def serve_ui(config: AgentConfig | None = None, *, host: str = "127.0.0.1", port: int = 8765) -> None:
+def serve_ui(
+    config: AgentConfig | None = None,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    open_browser: bool = False,
+) -> None:
     """Run the IYAL web app until interrupted."""
     server = create_server(config, host=host, port=port)
     actual_port = server.server_address[1]
-    print(f"IYAL Web UI listening at http://{host}:{actual_port} (Ctrl+C to stop)", flush=True)
+    url_host = "127.0.0.1" if host == "0.0.0.0" else host
+    url = f"http://{url_host}:{actual_port}"
+    print(f"IYAL Web UI listening at {url} (Ctrl+C to stop)", flush=True)
+    if open_browser:
+        threading.Timer(0.25, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

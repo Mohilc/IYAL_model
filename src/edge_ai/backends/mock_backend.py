@@ -171,6 +171,9 @@ class MockBackend:
                 return self._emit({"final": f"Current time ({last.get('timezone', 'local')}): {last['readable']}."}, t0, on_token)
 
             if last.get("status") == "ok":
+                if "key" in last and "value" in last and "saved" not in last:
+                    val_str = last["value"] if last["value"] is not None else "not set"
+                    return self._emit({"final": f"Your saved {last['key']} is {val_str}."}, t0, on_token)
                 if len(tool_results) >= 2 and "value" in tool_results[0] and "target" in tool_results[0]:
                     return self._emit(
                         {

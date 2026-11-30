@@ -1,31 +1,102 @@
-"""LoRA SFT + DPO alignment pipeline for sub-3B tool-calling edge agents.
+"""LoRA SFT + DPO alignment pipeline with validation, hardware guards, and GGUF/Ollama export.
 
 Recommended base models:
+  - Qwen/Qwen3.5-0.8B        (tiny / 8 GB laptop tier)
   - openbmb/MiniCPM5-1B      (mobile / Pi / 4 GB tier)
   - LiquidAI/LFM2.5-2.6B     (8 GB laptop tier)
-  - Qwen/Qwen3.5-0.8B / 4B   (tiny router or 16 GB workstation)
+  - Qwen/Qwen3.5-4B          (16 GB workstation tier)
 
-Install optional deps before training on a GPU host:
+Run on a GPU host (e.g., Google Colab T4 16 GB or local CUDA GPU):
   uv sync --extra finetune
+  python finetune/generate_dataset.py
+  python finetune/train_lora_dpo.py --model Qwen/Qwen3.5-0.8B --stage both
 """
 
 from __future__ import annotations
 
 import argparse
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
+import psutil
 
-def train(model_id: str, data_dir: Path, out_dir: Path, stage: str) -> None:
+from edge_ai.prompts import SINGLE_CONTEXT_MASTER_PROMPT
+
+
+def check_training_hardware(force_cpu: bool = False) -> bool:
+    """Verify CUDA GPU or ample CPU RAM before downloading multi-GB model weights."""
+    avail_gb = psutil.virtual_memory().available / (1024**3)
+    try:
+        import torch  # noqa: F401
+    except ImportError:
+        print(
+            "Missing GPU training libraries (`torch`, `transformers`, `peft`, `trl`, `datasets`).\n"
+            "On a GPU machine run: `uv sync --extra finetune`\n"
+            "Or upload `finetune/IYAL_Colab_Train_T4.ipynb` to Google Colab (free T4 16 GB GPU).",
+            file=sys.stderr,
+        )
+        return False
+
+    import torch
+
+    if torch.cuda.is_available():
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+        print(f"GPU detected: {torch.cuda.get_device_name(0)} ({vram_gb:.1f} GB VRAM)")
+        return True
+
+    if not force_cpu:
+        print(
+            f"No CUDA GPU detected (free CPU RAM: {avail_gb:.2f} GB).\n"
+            "Fine-tuning a 0.8B-2.6B LLM on CPU with low RAM will freeze or OOM.\n"
+            "Recommended: run `finetune/IYAL_Colab_Train_T4.ipynb` on a free Colab T4 GPU,\n"
+            "or pass `--force-cpu` on a >=16 GB RAM workstation.",
+            file=sys.stderr,
+        )
+        return False
+    return True
+
+
+def write_ollama_modelfile(gguf_path: Path, out_path: Path = Path("finetune/Modelfile.iyal")) -> Path:
+    """Generate an Ollama Modelfile preconfigured with IYAL's single-context prompt and greedy decoding."""
+    content = (
+        f"FROM {gguf_path.as_posix()}\n"
+        f"PARAMETER temperature 0\n"
+        f"PARAMETER num_ctx 4096\n"
+        f'SYSTEM """{SINGLE_CONTEXT_MASTER_PROMPT}"""\n'
+    )
+    out_path.write_text(content, encoding="utf-8")
+    return out_path
+
+
+def train(
+    model_id: str,
+    data_dir: Path,
+    out_dir: Path,
+    stage: str,
+    *,
+    use_4bit: bool = True,
+    llama_cpp_dir: Path | None = None,
+) -> None:
+    import torch
     from datasets import load_dataset
-    from peft import LoraConfig
-    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from peft import AutoPeftModelForCausalLM, LoraConfig
+    from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
     from trl import DPOConfig, DPOTrainer, SFTConfig, SFTTrainer
 
     tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    model = AutoModelForCausalLM.from_pretrained(model_id, trust_remote_code=True, device_map="auto")
+    bnb_cfg = None
+    if use_4bit and torch.cuda.is_available():
+        bnb_cfg = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_compute_dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16,
+        )
+
     lora_cfg = LoraConfig(
         r=16,
         lora_alpha=32,
@@ -35,44 +106,123 @@ def train(model_id: str, data_dir: Path, out_dir: Path, stage: str) -> None:
         target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
     )
 
+    sft_out = out_dir / "sft_lora"
+    dpo_out = out_dir / "dpo_lora"
+
     if stage in {"sft", "both"}:
-        sft_ds = load_dataset("json", data_files=str(data_dir / "sft_train.jsonl"), split="train")
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id,
+            trust_remote_code=True,
+            quantization_config=bnb_cfg,
+            device_map="auto",
+        )
+        sft_train = load_dataset("json", data_files=str(data_dir / "sft_train.jsonl"), split="train")
+        sft_val = load_dataset("json", data_files=str(data_dir / "sft_val.jsonl"), split="train")
         sft_args = SFTConfig(
-            output_dir=str(out_dir / "sft_lora"),
+            output_dir=str(sft_out),
             per_device_train_batch_size=2,
             gradient_accumulation_steps=4,
             learning_rate=2e-4,
-            num_train_epochs=3,
+            lr_scheduler_type="cosine",
+            warmup_ratio=0.1,
+            num_train_epochs=4,
             max_length=2048,
-            logging_steps=10,
+            eval_strategy="epoch",
+            save_strategy="epoch",
+            load_best_model_at_end=True,
+            logging_steps=5,
         )
-        trainer = SFTTrainer(model=model, args=sft_args, train_dataset=sft_ds, peft_config=lora_cfg, processing_class=tokenizer)
+        trainer = SFTTrainer(
+            model=model,
+            args=sft_args,
+            train_dataset=sft_train,
+            eval_dataset=sft_val,
+            peft_config=lora_cfg,
+            processing_class=tokenizer,
+        )
         trainer.train()
-        trainer.save_model(str(out_dir / "sft_lora"))
+        trainer.save_model(str(sft_out))
 
     if stage in {"dpo", "both"}:
-        dpo_ds = load_dataset("json", data_files=str(data_dir / "dpo_train.jsonl"), split="train")
+        dpo_train = load_dataset("json", data_files=str(data_dir / "dpo_train.jsonl"), split="train")
+        dpo_val = load_dataset("json", data_files=str(data_dir / "dpo_val.jsonl"), split="train")
+        base_for_dpo = str(sft_out) if (stage == "both" and sft_out.exists()) else model_id
+        dpo_model = AutoPeftModelForCausalLM.from_pretrained(
+            base_for_dpo,
+            is_trainable=True,
+            quantization_config=bnb_cfg,
+            device_map="auto",
+        ) if base_for_dpo == str(sft_out) else AutoModelForCausalLM.from_pretrained(
+            base_for_dpo,
+            trust_remote_code=True,
+            quantization_config=bnb_cfg,
+            device_map="auto",
+        )
         dpo_args = DPOConfig(
-            output_dir=str(out_dir / "dpo_lora"),
+            output_dir=str(dpo_out),
             per_device_train_batch_size=1,
             gradient_accumulation_steps=4,
             learning_rate=5e-5,
-            num_train_epochs=2,
+            num_train_epochs=3,
             beta=0.1,
+            eval_strategy="epoch",
             logging_steps=5,
         )
-        dpo_trainer = DPOTrainer(model=model, args=dpo_args, train_dataset=dpo_ds, peft_config=lora_cfg, processing_class=tokenizer)
+        dpo_trainer = DPOTrainer(
+            model=dpo_model,
+            args=dpo_args,
+            train_dataset=dpo_train,
+            eval_dataset=dpo_val,
+            peft_config=None if base_for_dpo == str(sft_out) else lora_cfg,
+            processing_class=tokenizer,
+        )
         dpo_trainer.train()
-        dpo_trainer.save_model(str(out_dir / "dpo_lora"))
+        dpo_trainer.save_model(str(dpo_out))
 
-    print("Training finished. Convert merged weights to Q4_K_M GGUF via llama.cpp convert_hf_to_gguf.py + llama-quantize.")
+    # Merge final LoRA weights into FP16 model directory for GGUF quantization
+    final_adapter = dpo_out if dpo_out.exists() else sft_out
+    merged_dir = out_dir / "merged_hf"
+    if final_adapter.exists():
+        peft_model = AutoPeftModelForCausalLM.from_pretrained(str(final_adapter), device_map="auto")
+        merged = peft_model.merge_and_unload()
+        merged.save_pretrained(str(merged_dir))
+        tokenizer.save_pretrained(str(merged_dir))
+        print(f"Saved merged HF model to {merged_dir}")
+
+    gguf_q4 = Path("models/iyal-tuned-Q4_K_M.gguf")
+    if llama_cpp_dir and (llama_cpp_dir / "convert_hf_to_gguf.py").is_file():
+        gguf_f16 = out_dir / "iyal-f16.gguf"
+        gguf_q4.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [sys.executable, str(llama_cpp_dir / "convert_hf_to_gguf.py"), str(merged_dir), "--outfile", str(gguf_f16)],
+            check=True,
+        )
+        quant_bin = shutil.which("llama-quantize") or str(llama_cpp_dir / "build/bin/llama-quantize")
+        subprocess.run([quant_bin, str(gguf_f16), str(gguf_q4), "Q4_K_M"], check=True)
+        print(f"Quantized GGUF written to {gguf_q4}")
+
+    modelfile = write_ollama_modelfile(gguf_q4)
+    print(f"Wrote Ollama Modelfile: {modelfile} (`ollama create iyal -f {modelfile}`)")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--model", default="openbmb/MiniCPM5-1B")
+    parser = argparse.ArgumentParser(description="Train IYAL with QLoRA SFT + DPO alignment")
+    parser.add_argument("--model", default="Qwen/Qwen3.5-0.8B")
     parser.add_argument("--data-dir", type=Path, default=Path("finetune/data"))
     parser.add_argument("--out-dir", type=Path, default=Path("finetune/checkpoints"))
     parser.add_argument("--stage", choices=["sft", "dpo", "both"], default="both")
+    parser.add_argument("--no-4bit", action="store_true")
+    parser.add_argument("--force-cpu", action="store_true")
+    parser.add_argument("--llama-cpp-dir", type=Path, default=None)
     args = parser.parse_args()
-    train(args.model, args.data_dir, args.out_dir, args.stage)
+
+    if not check_training_hardware(force_cpu=args.force_cpu):
+        raise SystemExit(1)
+    train(
+        args.model,
+        args.data_dir,
+        args.out_dir,
+        args.stage,
+        use_4bit=not args.no_4bit,
+        llama_cpp_dir=args.llama_cpp_dir,
+    )

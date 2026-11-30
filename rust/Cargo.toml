@@ -1,0 +1,15 @@
+[package]
+name = "iyal_rs"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-lag pure-Rust runtime for IYAL on-device LLM agent, trained TF-IDF router, RAG, and ESP32 bridge."
+
+[[bin]]
+name = "iyal-rs"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

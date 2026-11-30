@@ -217,6 +217,7 @@ source = { editable = "." }
 dependencies = [
     { name = "httpx" },
     { name = "psutil" },
+    { name = "tzdata" },
 ]
 
 [package.optional-dependencies]
@@ -251,6 +252,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "transformers", marker = "extra == 'finetune'", specifier = ">=4.46.0" },
     { name = "trl", marker = "extra == 'finetune'", specifier = ">=0.12.0" },
+    { name = "tzdata", specifier = ">=2024.1" },
 ]
 provides-extras = ["llamacpp", "mqtt", "pdf", "finetune", "dev"]
 
