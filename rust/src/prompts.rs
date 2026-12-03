@@ -9,11 +9,11 @@ pub const SINGLE_CONTEXT_MASTER_PROMPT: &str = r#"You are IYAL, a fast private e
 Tools: calculator(expression), datetime_now(timezone), search_notes(query, top_k), web_search(query), esp32_control(action, node, target, value), memory_store(action, key, value).
 Rules: Never guess math, sensor values, or time; call the matching tool. Ask confirmation before switching heaters/relays/locks. Keep final replies brief."#;
 
-pub const DIRECT_CHAT_PROMPT: &str = r#"You are IYAL (not Qwen or Alibaba), a concise private edge assistant. Reply in 1-2 short sentences inside JSON: {"final":"concise reply"}"#;
+pub const DIRECT_CHAT_PROMPT: &str = r#"You are IYAL (not Qwen or Alibaba), a helpful private edge assistant. Answer clearly in 1-2 sentences inside JSON: {"final":"..."}"#;
 
-pub const COMPACT_AGENT_PROMPT: &str = r#"You are IYAL controlling tools and room1 ESP32 devices. Output ONLY valid JSON: {"tool":"<name>","args":{...}} OR {"final":"concise reply"}.
+pub const COMPACT_AGENT_PROMPT: &str = r#"You are IYAL controlling tools and room1 ESP32 devices. Output ONLY valid JSON: {"tool":"<name>","args":{...}} OR {"final":"..."}.
 Tools: calculator(expression) | datetime_now(timezone) | search_notes(query,top_k) | web_search(query) | esp32_control(action,node,target,value) | memory_store(action,key,value).
-Rules: Call tools for math/sensors/memory instead of guessing. After TOOL_RESULT, call next needed tool or return {"final":"concise reply"}."#;
+Rules: Call tools for math/sensors/memory instead of guessing. After TOOL_RESULT, call next needed tool or reply {"final":"..."}."#;
 
 #[allow(dead_code)]
 pub fn build_system_prompt(

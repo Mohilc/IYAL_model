@@ -481,6 +481,11 @@ impl AgentEngine {
             || lower.contains("pin")
             || lower.contains("wiring")
             || lower.contains("diagram")
+            || lower.contains("my note")
+            || lower.contains("my doc")
+            || lower.contains("search notes")
+            || lower.starts_with("translate ")
+            || lower.starts_with("rewrite ")
             || lower.starts_with("explain ")
             || lower.starts_with("why ")
             || lower.starts_with("how does ")
@@ -573,23 +578,41 @@ impl AgentEngine {
                 let msg = if r2.get("status").and_then(|s| s.as_str()) == Some("confirmation_required") {
                     format!("Action awaiting confirmation: {}", r2.get("reason").and_then(|s| s.as_str()).unwrap_or("confirm required"))
                 } else {
-                    format!("room1 {sensor} is {cur}, so I set {dev} to {desired}.")
+                    format!("room1 {sensor} is {cur:.1}, so I set {dev} to {desired}.")
                 };
                 steps.push(AgentStep { step: 3, tool: None, args: None, tool_result: None, final_text: Some(msg.clone()), repaired_json: false });
                 return Some((steps, tools, msg));
             }
-            let msg = format!("room1 {sensor} is {cur} (threshold {thresh}), no switch needed.");
+            let msg = format!("room1 {sensor} is {cur:.1} (threshold {thresh}), no switch needed.");
             steps.push(AgentStep { step: 2, tool: None, args: None, tool_result: None, final_text: Some(msg.clone()), repaired_json: false });
             return Some((steps, tools, msg));
         }
 
-        // State C: Standalone safe AST calculator
+        // State C: Standalone safe AST calculator (plus optional save/remember chaining)
         if !lower.contains("if ") && (lower.contains("calculate") || lower.contains("compute") || lower.contains("sqrt(") || has_math_op(user_msg)) {
             let expr = extract_math_expr(user_msg);
             if !expr.is_empty() && safe_eval_math(&expr).is_ok() {
                 let r1 = self.run_tool_step(1, "calculator", json_obj([("expression", JsonValue::String(expr.clone()))]), confirm, on_step, &mut steps);
                 tools += 1;
                 if let Some(num) = r1.get("result").and_then(|v| v.as_f64()) {
+                    if lower.contains("save") || lower.contains("remember") {
+                        let _ = self.run_tool_step(
+                            2,
+                            "memory_store",
+                            json_obj([
+                                ("action", JsonValue::String("save".into())),
+                                ("key", JsonValue::String("last_calculation".into())),
+                                ("value", JsonValue::String(format!("{num}"))),
+                            ]),
+                            confirm,
+                            on_step,
+                            &mut steps,
+                        );
+                        tools += 1;
+                        let msg = format!("{expr} = {num}, saved to memory.");
+                        steps.push(AgentStep { step: 3, tool: None, args: None, tool_result: None, final_text: Some(msg.clone()), repaired_json: false });
+                        return Some((steps, tools, msg));
+                    }
                     let msg = format!("The result of {expr} is {num}.");
                     steps.push(AgentStep { step: 2, tool: None, args: None, tool_result: None, final_text: Some(msg.clone()), repaired_json: false });
                     return Some((steps, tools, msg));
@@ -684,7 +707,12 @@ impl AgentEngine {
         }
 
         // State F: Datetime, explicit note search, offline web gate
-        if lower.contains("what time") || lower.contains("current time") || lower.contains("today's date") || lower.contains("date and time") {
+        if lower.contains("local time")
+            || lower.contains("what time")
+            || lower.contains("current time")
+            || lower.contains("today's date")
+            || lower.contains("date and time")
+        {
             let tz = if lower.contains("utc") { "UTC" } else if lower.contains("kolkata") { "Asia/Kolkata" } else { "local" };
             let r1 = self.run_tool_step(1, "datetime_now", json_obj([("timezone", JsonValue::String(tz.into()))]), confirm, on_step, &mut steps);
             tools += 1;
