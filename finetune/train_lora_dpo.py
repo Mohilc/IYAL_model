@@ -100,6 +100,33 @@ def _tok_kwarg(trainer_cls, tokenizer) -> dict:
     return {"processing_class": tokenizer} if "processing_class" in params else {"tokenizer": tokenizer}
 
 
+def _dtype_kwarg(compute_dtype) -> dict:
+    from transformers import PreTrainedModel
+
+    params = inspect.signature(PreTrainedModel.from_pretrained).parameters
+    return {"dtype": compute_dtype} if "dtype" in params else {"torch_dtype": compute_dtype}
+
+
+def _sanitize_model_dtypes(model, compute_dtype, has_cuda: bool) -> None:
+    """Keep frozen weights in compute_dtype (fp16 on T4) and trainable LoRA weights in fp32 (no bf16)."""
+    import torch
+
+    if compute_dtype != torch.float16:
+        return
+    if hasattr(model, "config"):
+        model.config.dtype = torch.float16
+        if hasattr(model.config, "torch_dtype"):
+            model.config.torch_dtype = torch.float16
+    for param in model.parameters():
+        if param.dtype == torch.bfloat16:
+            param.data = param.data.to(torch.float32 if param.requires_grad else torch.float16)
+        elif param.requires_grad and has_cuda and param.dtype == torch.float16:
+            param.data = param.data.to(torch.float32)
+    for buf in model.buffers():
+        if buf.dtype == torch.bfloat16:
+            buf.data = buf.data.to(torch.float16)
+
+
 def train(
     model_id: str,
     data_dir: Path,
@@ -112,7 +139,7 @@ def train(
     import torch
     import datasets
     from datasets import load_dataset
-    from peft import AutoPeftModelForCausalLM, LoraConfig
+    from peft import AutoPeftModelForCausalLM, LoraConfig, get_peft_model, prepare_model_for_kbit_training
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
     from trl import DPOConfig, DPOTrainer, SFTConfig, SFTTrainer
 
@@ -152,10 +179,16 @@ def train(
         model = AutoModelForCausalLM.from_pretrained(
             model_id,
             trust_remote_code=True,
-            torch_dtype=compute_dtype,
             quantization_config=bnb_cfg,
             device_map="auto",
+            **_dtype_kwarg(compute_dtype),
         )
+        _sanitize_model_dtypes(model, compute_dtype, has_cuda)
+        if use_4bit and has_cuda:
+            model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=False)
+        model = get_peft_model(model, lora_cfg)
+        _sanitize_model_dtypes(model, compute_dtype, has_cuda)
+
         sft_train = load_dataset("json", data_files=str(data_dir / "sft_train.jsonl"), split="train")
         sft_val = load_dataset("json", data_files=str(data_dir / "sft_val.jsonl"), split="train")
         sft_args = _build_config(
@@ -181,7 +214,6 @@ def train(
             args=sft_args,
             train_dataset=sft_train,
             eval_dataset=sft_val,
-            peft_config=lora_cfg,
             **_tok_kwarg(SFTTrainer, tokenizer),
         )
         trainer.train()
@@ -191,19 +223,28 @@ def train(
         dpo_train = load_dataset("json", data_files=str(data_dir / "dpo_train.jsonl"), split="train")
         dpo_val = load_dataset("json", data_files=str(data_dir / "dpo_val.jsonl"), split="train")
         base_for_dpo = str(sft_out) if (stage == "both" and sft_out.exists()) else model_id
-        dpo_model = AutoPeftModelForCausalLM.from_pretrained(
-            base_for_dpo,
-            is_trainable=True,
-            torch_dtype=compute_dtype,
-            quantization_config=bnb_cfg,
-            device_map="auto",
-        ) if base_for_dpo == str(sft_out) else AutoModelForCausalLM.from_pretrained(
-            base_for_dpo,
-            trust_remote_code=True,
-            torch_dtype=compute_dtype,
-            quantization_config=bnb_cfg,
-            device_map="auto",
-        )
+        if base_for_dpo == str(sft_out):
+            dpo_model = AutoPeftModelForCausalLM.from_pretrained(
+                base_for_dpo,
+                is_trainable=True,
+                quantization_config=bnb_cfg,
+                device_map="auto",
+                **_dtype_kwarg(compute_dtype),
+            )
+        else:
+            dpo_model = AutoModelForCausalLM.from_pretrained(
+                base_for_dpo,
+                trust_remote_code=True,
+                quantization_config=bnb_cfg,
+                device_map="auto",
+                **_dtype_kwarg(compute_dtype),
+            )
+            _sanitize_model_dtypes(dpo_model, compute_dtype, has_cuda)
+            if use_4bit and has_cuda:
+                dpo_model = prepare_model_for_kbit_training(dpo_model, use_gradient_checkpointing=False)
+            dpo_model = get_peft_model(dpo_model, lora_cfg)
+        _sanitize_model_dtypes(dpo_model, compute_dtype, has_cuda)
+
         dpo_args = _build_config(
             DPOConfig,
             output_dir=str(dpo_out),
@@ -223,7 +264,6 @@ def train(
             args=dpo_args,
             train_dataset=dpo_train,
             eval_dataset=dpo_val,
-            peft_config=None if base_for_dpo == str(sft_out) else lora_cfg,
             **_tok_kwarg(DPOTrainer, tokenizer),
         )
         dpo_trainer.train()
@@ -235,9 +275,9 @@ def train(
     if final_adapter.exists():
         peft_model = AutoPeftModelForCausalLM.from_pretrained(
             str(final_adapter),
-            torch_dtype=torch.float16,
             device_map="auto",
             trust_remote_code=True,
+            **_dtype_kwarg(torch.float16),
         )
         merged = peft_model.merge_and_unload()
         merged.save_pretrained(str(merged_dir))
