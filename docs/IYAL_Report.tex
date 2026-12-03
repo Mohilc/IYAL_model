@@ -1,0 +1,274 @@
+\documentclass[a4paper]{article}
+
+\usepackage[english]{babel}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{float}
+\usepackage{graphicx}
+\graphicspath{{images/}{./}}
+\usepackage[colorinlistoftodos]{todonotes}
+\usepackage[authoryear]{natbib}
+\usepackage{hyperref}
+\usepackage{authblk}
+\usepackage[margin=1in]{geometry}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.12}
+
+\IfFileExists{trackchanges.sty}{%
+  \usepackage[inline,ignoremode]{trackchanges}%
+  \addeditor{MWS}%
+}{}
+
+\title{IYAL Edge-AI Team, Fall 2026}
+\author{Mohil (Mohilc) \\ IYAL Edge-AI Project}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+IYAL is an offline-first, zero-dependency Rust (\texttt{iyal-rs}) runtime and ReAct agent engineered for constrained edge hardware, including 4--8\,GB laptops, single-board computers, and ESP32 IoT nodes. Our goal was to eliminate Python runtime overhead, add constrained JSON/GBNF decoding, and provide a responsive Web UI with hardware-aware model selection and live Ollama downloads. We achieved a 100\% pass rate on the 50-prompt deterministic Rust benchmark (12.016\,ms total, 0.24\,ms/prompt) and 9.49--10.59\,tok/s live CPU throughput with \texttt{qwen3.5:0.8b}. Future work focuses on completing QLoRA and DPO fine-tuning on a T4 GPU to improve multi-step tool chaining.
+\end{abstract}
+
+\section*{Introduction}
+Running modern large language models (LLMs) locally on consumer laptops with limited free memory ($<2$\,GB available RAM) and CPU-only execution often leads to severe latency, memory swapping, and unreliable tool invocation. The IYAL project addresses this challenge by combining a compiled, zero-dependency Rust orchestrator (\texttt{iyal-rs}) with quantized sub-1B and 2B edge models, deterministic query routing, and hardware-enforced safety confirmation gates for physical actuators such as ESP32 relays.
+
+By eliminating heavy interpreter stacks and dynamically filtering downloadable models to match the host machine's physical RAM and core count, IYAL lowers the barrier to private, low-latency, offline-capable AI assistants. Building upon the initial Python prototype, this phase migrated the entire runtime, dataset generator, router trainer, HTTP/SSE server, and benchmark suite into pure Rust, while integrating a glassmorphic Web UI and a live Ollama model manager.
+
+\section*{Literature Review}
+Structured agentic behavior in small language models relies on interleaving reasoning traces with external tool execution. \citet{yao2023react} introduced the ReAct paradigm, demonstrating that alternating thought steps and structured tool actions reduces hallucination and grounds answers in verifiable observations. For local knowledge lookup without inflating context windows, retrieval-augmented generation (RAG) retrieves relevant document chunks via vector similarity prior to generation \citep{lewis2020rag}.
+
+When adapting compact open-weight models to strict JSON tool schemas, full-parameter fine-tuning is prohibitively expensive on edge hardware. Low-Rank Adaptation (LoRA) freezes pretrained weights and trains compact rank-decomposition matrices \citep{hu2022lora}, while QLoRA extends this to 4-bit quantized base weights on a single 16\,GB T4 GPU \citep{dettmers2023qlora}. To further penalize invalid JSON outputs or missed tool calls without training a separate reward model, Direct Preference Optimization (DPO) aligns model policy directly from preferred and rejected response pairs \citep{rafailov2023dpo}. IYAL builds on these foundations by pairing a sub-millisecond Rust TF-IDF router and strict JSON schema/GBNF enforcement with an offline Colab T4 QLoRA+DPO fine-tuning pipeline.
+
+\section*{Previous Work}
+Earlier development in this repository established a modular Python reference implementation (\texttt{src/edge\_ai/}) covering hardware tiering, ReAct tool execution, cosine-similarity RAG, persistent key-value memory, and an initial web dashboard. While functionally complete, the Python stack introduced startup overhead, external dependency management (\texttt{uv}/\texttt{pyproject.toml}), and interpreter latency during routing and JSON validation.
+
+In the current iteration, all runtime components were rewritten in pure Rust using only the Rust standard library (\texttt{0} external crates), reducing routing and orchestration overhead to sub-millisecond levels. Additionally, the legacy Python source tree and tests were retired in favor of integrated Rust unit/server tests and a standalone release binary (\texttt{iyal-rs.exe}).
+
+\section*{Methods}
+
+\subsection*{Experimental Apparatus}
+All experiments were conducted on a consumer Windows laptop running Windows (\texttt{x86\_64}) with 2 physical / 4 logical CPU cores and 7.67\,GB total system RAM (1.06--1.14\,GB available during active testing, CPU-only inference). The software apparatus consists of:
+\begin{itemize}
+\item \textbf{Pure-Rust Runtime (\texttt{iyal-rs.exe}):} Compiled with \texttt{cargo build --release} (LTO enabled), hosting the HTTP/SSE Web UI server on \texttt{127.0.0.1:8765}, a two-stage Hybrid Router (deterministic rules + TF-IDF Softmax classifier in \texttt{models/iyal\_router\_model.bin}), an AST-validated math evaluator, local RAG/memory persistence, and an ESP32 bridge.
+\item \textbf{Local Inference Backend (Ollama):} Running locally on \texttt{127.0.0.1:11434} with \texttt{qwen3.5:0.8b} (1.23\,GB Q4 quantized weights), constrained via \texttt{"format": "json"} and \texttt{"think": false} to prevent reasoning-token stalls.
+\item \textbf{ESP32 IoT Node \& Safety Gate:} Simulated and HTTP-accessible Room1 sensor/actuator node exposing temperature/humidity readings and fan/LED relays behind a mandatory human-in-the-loop confirmation gate.
+\end{itemize}
+
+Figure~\ref{fig:apparatus} illustrates the physical and network topology of the experimental apparatus, while Figure~\ref{fig:architecture} details the internal software pipeline from Web UI input to tool execution and local inference.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.92\textwidth]{iyal_apparatus.jpg}
+\caption{Experimental hardware and local network apparatus showing the Edge Laptop Host (\texttt{iyal-rs} on port 8765), local Ollama inference engine (port 11434), and ESP32 Room1 IoT node protected by the confirmation gate.}
+\label{fig:apparatus}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{iyal_architecture.jpg}
+\caption{End-to-end IYAL software architecture illustrating the Hybrid TF-IDF Router (\texttt{DIRECT}, \texttt{TOOL}, \texttt{COMPLEX}), local tool sandbox, and local inference backends.}
+\label{fig:architecture}
+\end{figure}
+
+\subsection*{Procedure}
+System verification and benchmarking followed a three-part procedure:
+\begin{enumerate}
+\item \textbf{Automated Unit \& Integration Tests:} Executed \texttt{cargo test --manifest-path rust\textbackslash Cargo.toml} to validate hardware profiling, AST calculator safety, RAG/memory persistence, ESP32 confirmation gating, SSE chat streaming, and the \texttt{/api/models}, \texttt{/api/models/select}, and \texttt{/api/models/pull} endpoints.
+\item \textbf{Deterministic 50-Prompt Rust Benchmark:} Executed \texttt{iyal-rs.exe bench} against \texttt{benchmarks/prompts\_50.json} in \texttt{rust-mock} mode to isolate and measure pure-Rust routing, JSON parsing, and tool-dispatch latency.
+\item \textbf{Live \texttt{qwen3.5:0.8b} End-to-End Runs:} Executed representative prompts via \texttt{iyal-rs.exe --backend ollama --model qwen3.5:0.8b run --trace} covering direct chat, explicit math, explicit ESP32 sensing, natural-language sensor querying, memory storage, and two-step read-plus-math chaining, recording Time-To-First-Token (TTFT), total latency, throughput (tok/s), and tool accuracy.
+\end{enumerate}
+
+\section*{Results and Analysis}
+On the deterministic 50-prompt benchmark (\texttt{benchmarks/prompts\_50.json}), the pure-Rust engine achieved 50/50 passes (100\%) and 100\% strict JSON compliance in 12.016\,ms total (0.24\,ms per prompt). This confirms that the Rust router, memory/RAG retrieval, and AST calculator introduce negligible overhead ($<1$\,ms) compared to neural token generation, and all 4 Rust test suites passed with zero failures.
+
+Live CPU evaluation of stock (untuned) \texttt{qwen3.5:0.8b} via Ollama (Table~\ref{tab:perf} and Figure~\ref{fig:latency_chart}) demonstrated consistent generation throughput between 9.49 and 10.59\,tok/s on 2 physical / 4 logical CPU cores. Direct conversation completed in 5.37\,s total (2.84\,s TTFT), while explicit single-tool calls (\texttt{calculator} and \texttt{esp32\_control}) succeeded accurately in 17.70\,s and 10.08\,s respectively. The higher TTFT observed on the math prompt (10.98\,s) reflects prompt prefill time for the structured tool schema on CPU.
+
+\begin{table}[H]
+\centering
+\caption{Measured IYAL runtime and live \texttt{qwen3.5:0.8b} performance across deterministic and Ollama CPU runs.}
+\begin{tabular}{| l | c | c | c | c |}
+\hline
+\textbf{Task / Mode} & \textbf{Route} & \textbf{TTFT (ms)} & \textbf{Total (ms)} & \textbf{Speed / Result} \\ \hline
+Rust 50-Prompt Suite (\texttt{mock}) & All & -- & 12.016 & 0.24\,ms/prompt (50/50) \\ \hline
+Direct Chat (\texttt{qwen3.5:0.8b}) & \texttt{DIRECT} & 2840.4 & 5370.9 & 9.53\,tok/s (Pass) \\ \hline
+Explicit Math (\texttt{245*18+912}) & \texttt{TOOL} & 10975.0 & 17700.0 & 10.59\,tok/s (Pass: 5322) \\ \hline
+Explicit ESP32 Read & \texttt{TOOL} & 1819.1 & 10076.3 & 9.59\,tok/s (Pass: 32.4$^\circ$C) \\ \hline
+Natural ESP32 Query & \texttt{TOOL} & 1131.8 & 10604.4 & 9.49\,tok/s (Missed tool) \\ \hline
+Memory Save (\texttt{Rust}) & \texttt{TOOL} & 7447.6 & 16498.4 & 9.95\,tok/s (Missed tool) \\ \hline
+2-Step Read + Math & \texttt{TOOL} & 1449.1 & 6740.9 & 9.90\,tok/s (Caught empty expr) \\
+\hline
+\end{tabular}
+\label{tab:perf}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar,
+    width=0.92\textwidth,
+    height=6.2cm,
+    bar width=11pt,
+    ylabel={Time (seconds)},
+    symbolic x coords={Direct Chat, Math Tool, ESP32 Read, Natural ESP32, Memory Save, Read+Math},
+    xtick=data,
+    x tick label style={rotate=20, anchor=east, font=\small},
+    legend style={at={(0.5,1.05)}, anchor=south, legend columns=-1},
+    ymin=0, ymax=20,
+    ymajorgrids=true,
+    grid style=dashed
+]
+\addplot[fill=cyan!60!black] coordinates {(Direct Chat,2.84) (Math Tool,10.98) (ESP32 Read,1.82) (Natural ESP32,1.13) (Memory Save,7.45) (Read+Math,1.45)};
+\addplot[fill=blue!45!white] coordinates {(Direct Chat,5.37) (Math Tool,17.70) (ESP32 Read,10.08) (Natural ESP32,10.60) (Memory Save,16.50) (Read+Math,6.74)};
+\legend{TTFT (s), Total Latency (s)}
+\end{axis}
+\end{tikzpicture}
+\caption{Measured Time-To-First-Token (TTFT) and total response latency for live \texttt{qwen3.5:0.8b} CPU execution via Ollama.}
+\label{fig:latency_chart}
+\end{figure}
+
+In the live spot check, the Hybrid Router classified 6/6 prompts into the correct route, while the untuned stock \texttt{qwen3.5:0.8b} weights achieved 3/6 end-to-end tool/direct passes. On implicit requests (casual temperature phrasing, memory saving, and two-step chaining), the base 0.8B model either narrated tool instructions in prose or emitted an empty calculator expression, which the Rust AST validator safely intercepted without crashing. This gap aligns with expectations for untuned sub-1B weights and motivates QLoRA+DPO fine-tuning.
+
+To prevent users from downloading models that exceed device memory, \texttt{GET /api/models} classifies candidate models against detected RAM (Table~\ref{tab:catalog}). On the test laptop (7.67\,GB total / 1.06\,GB free), \texttt{qwen3:0.6b} and \texttt{qwen3.5:0.8b} are marked \texttt{optimal}, 1B--2.6B models are marked \texttt{tight}, and 4B--9B models are flagged \texttt{heavy} and hidden by default.
+
+\begin{table}[H]
+\centering
+\caption{System-aware model compatibility catalog reported by \texttt{GET /api/models} on the 7.67\,GB RAM host.}
+\begin{tabular}{| l | c | c | c | c |}
+\hline
+\textbf{Model Tag} & \textbf{Size (GB)} & \textbf{Min RAM (GB)} & \textbf{Compatibility} & \textbf{Fits System} \\ \hline
+\texttt{qwen3:0.6b} & 0.55 & 1.5 & \texttt{optimal} & Yes \\ \hline
+\texttt{qwen3.5:0.8b} (Installed, Rec.) & 1.23 & 2.0 & \texttt{optimal} & Yes \\ \hline
+\texttt{minicpm5:1b} & 1.00 & 3.0 & \texttt{tight} & Yes \\ \hline
+\texttt{lfm2.5:2.6b} & 1.90 & 6.0 & \texttt{tight} & Yes \\ \hline
+\texttt{qwen3.5:2b} & 2.20 & 6.0 & \texttt{tight} & Yes \\ \hline
+\texttt{qwen3.5:4b} & 3.40 & 10.0 & \texttt{heavy} & No \\ \hline
+\texttt{qwen3.5:9b} & 6.60 & 16.0 & \texttt{heavy} & No \\
+\hline
+\end{tabular}
+\label{tab:catalog}
+\end{table}
+
+\section*{Conclusions}
+Migrating IYAL to pure Rust delivered deterministic sub-millisecond orchestration (0.24\,ms/prompt, 50/50 benchmark pass) and reliable hardware-aware model management with live SSE download streaming. While untuned stock \texttt{qwen3.5:0.8b} runs smoothly at $\sim$10\,tok/s within 1.1\,GB of free RAM and handles direct chat and explicit single-tool calls reliably, fine-tuned weights are essential for consistent implicit memory writes and multi-step tool chaining at the sub-1B scale.
+
+\section*{Future Work}
+Next steps focus on generating IYAL's synthetic SFT and DPO preference splits via \texttt{iyal-rs.exe gen-data}, running QLoRA + DPO fine-tuning on a Google Colab T4 GPU using \texttt{finetune/IYAL\_Colab\_Train\_T4.ipynb}, and exporting quantized \texttt{.gguf} weights into \texttt{models/}. Once exported, the new \textbf{Local GGUF} auto-discovery in the Web UI will allow side-by-side accuracy benchmarking against stock Ollama weights.
+
+\begin{thebibliography}{5}
+
+\bibitem[Dettmers et~al.(2023)]{dettmers2023qlora}
+Dettmers, T., Pagnoni, A., Holtzman, A., \& Zettlemoyer, L. (2023).
+\newblock {QLoRA}: Efficient finetuning of quantized {LLMs}.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}.
+
+\bibitem[Hu et~al.(2022)]{hu2022lora}
+Hu, E.~J., Shen, Y., Wallis, P., Allen-Zhu, Z., Li, Y., Wang, S., Wang, L., \& Chen, W. (2022).
+\newblock {LoRA}: Low-rank adaptation of large language models.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}.
+
+\bibitem[Lewis et~al.(2020)]{lewis2020rag}
+Lewis, P., Perez, E., Piktus, A., Petroni, F., Karpukhin, V., Goyal, N., K{\"u}ttler, H., Lewis, M., Yih, W.-t., Rockt{\"a}schel, T., Riedel, S., \& Kiela, D. (2020).
+\newblock Retrieval-augmented generation for knowledge-intensive {NLP} tasks.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}.
+
+\bibitem[Rafailov et~al.(2023)]{rafailov2023dpo}
+Rafailov, R., Sharma, A., Mitchell, E., Ermon, S., Manning, C.~D., \& Finn, C. (2023).
+\newblock Direct preference optimization: Your language model is secretly a reward model.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}.
+
+\bibitem[Yao et~al.(2023)]{yao2023react}
+Yao, S., Zhao, J., Yu, D., Du, N., Shafran, I., Narasimhan, K., \& Cao, Y. (2023).
+\newblock {ReAct}: Synergizing reasoning and acting in language models.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}.
+
+\end{thebibliography}
+
+\clearpage
+
+\part*{Semester Schedule}
+
+\subsection*{Task Map}
+Figure~\ref{fig:taskmap} presents the project task hierarchy across Dataset \& Training, Pure-Rust Runtime, Inference \& IoT, and Web UI \& Documentation.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.95\textwidth]{iyal_task_map.jpg}
+\caption{IYAL Edge-AI project task map organized across four engineering workstreams.}
+\label{fig:taskmap}
+\end{figure}
+
+\subsection*{Task List}
+\begin{enumerate}
+\item \checkmark{} Design Hybrid Router, ReAct tool schemas, and safety gate (Completed) - Mohil (Mohilc).
+\item \checkmark{} Port full runtime, trainer, RAG, and HTTP/SSE server to zero-dependency Rust (Completed) - Mohil (Mohilc).
+\item \checkmark{} Remove legacy Python runtime and verify 4/4 Rust tests and 50/50 mock benchmark (Completed) - Mohil (Mohilc).
+\item \checkmark{} Install Ollama, pull \texttt{qwen3.5:0.8b}, and build glassmorphic Web UI with system-aware model downloader (Completed) - Mohil (Mohilc).
+\item \checkmark{} Push pure-Rust release, Web UI, and model picker to GitHub \texttt{origin/main} (Completed) - Mohil (Mohilc).
+\item Run Colab T4 QLoRA + DPO fine-tuning (\texttt{IYAL\_Colab\_Train\_T4.ipynb}) and export fine-tuned \texttt{.gguf} weights (In Progress) - Mohil (Mohilc).
+\end{enumerate}
+\textbf{Report Proofreader:} Mohil (Mohilc)
+
+\clearpage
+
+\part*{Manual}
+This manual documents the build, verification, and configuration procedures required for future contributors to reproduce and extend IYAL.
+
+\section*{Experimental Methods}
+\begin{enumerate}
+\item \textbf{Build and Test the Rust Binary:}
+	\begin{enumerate}
+	\item Run unit and live HTTP/SSE integration tests: \texttt{cargo test --manifest-path rust\textbackslash Cargo.toml}.
+	\item Compile the optimized release binary: \texttt{cargo build --release --manifest-path rust\textbackslash Cargo.toml}.
+	\end{enumerate}
+\item \textbf{Inspect Hardware Profile and Run Benchmarks:}
+	\begin{enumerate}
+	\item Query detected RAM, CPU cores, and auto-selected tier: \texttt{.\textbackslash rust\textbackslash target\textbackslash release\textbackslash iyal-rs.exe hardware}.
+	\item Run the 50-prompt deterministic suite: \texttt{.\textbackslash rust\textbackslash target\textbackslash release\textbackslash iyal-rs.exe bench}.
+	\end{enumerate}
+\item \textbf{Launch Web UI with Live Ollama Backend:}
+	\begin{enumerate}
+	\item Ensure Ollama is listening on \texttt{http://127.0.0.1:11434}.
+	\item Start the Web UI: \texttt{.\textbackslash rust\textbackslash target\textbackslash release\textbackslash iyal-rs.exe --backend ollama --model qwen3.5:0.8b ui --open}.
+	\item Use the \textbf{Model \& Runtime} sidebar card to inspect compatible models, download new tags via SSE, or activate local \texttt{.gguf} files in \texttt{models/}.
+	\end{enumerate}
+\end{enumerate}
+
+\section*{Experimental Checklist}
+\begin{itemize}
+\item Verify \texttt{cargo test} passes 4/4 tests with zero warnings before benchmarking.
+\item Confirm Ollama is reachable at \texttt{http://127.0.0.1:11434/api/tags} (\texttt{Ollama Online} badge in the UI).
+\item Close heavy background applications when testing \texttt{tight} models (\texttt{2B--2.6B}) on 8\,GB hosts so at least 2.5\,GB RAM is free.
+\item Never commit \texttt{rust/target/}, \texttt{.edge\_ai/}, or large \texttt{*.gguf} binaries to Git (verified via \texttt{.gitignore}).
+\end{itemize}
+
+\section*{IYAL Runtime Method File \& Configuration}
+Runtime behavior is governed by compiled Rust modules in \texttt{rust/src/} rather than external config files.
+
+\subsection*{States}
+\begin{itemize}
+\item \underline{DIRECT} -- Standard conversational queries routed without tool injection for minimum TTFT.
+\item \underline{TOOL} -- Single-step structured JSON invocation for \texttt{calculator}, \texttt{esp32\_control}, \texttt{search\_notes}, or \texttt{memory\_store}.
+\item \underline{COMPLEX} -- Multi-step ReAct loop with optional \texttt{/think} reasoning and up to multiple sequential tool observations.
+\item \underline{SAFETY\_CONFIRM} -- Blocking human-in-the-loop modal/CLI confirmation required before actuating physical ESP32 devices (e.g., heater or fan relays).
+\end{itemize}
+
+\subsection*{Set Points}
+\begin{itemize}
+\item \textbf{Tiny Tier Context (\texttt{n\_ctx}):} \texttt{2048} tokens, \texttt{n\_threads = 2}, \texttt{kv\_cache = q8\_0}, \texttt{flash\_attn = true} (selected automatically when total RAM $< 3$\,GB or free RAM $< 1.3$\,GB).
+\item \textbf{Decoding Temperature:} \texttt{0} with \texttt{"format": "json"} (Ollama) and GBNF grammar (\texttt{llama-server}) for deterministic schema adherence.
+\item \textbf{Model Tag Validation:} Alphanumeric, \texttt{.}, \texttt{\_}, \texttt{:}, \texttt{-}, and \texttt{/} up to 80 characters without \texttt{..} traversal before forwarding to \texttt{/api/pull}.
+\end{itemize}
+
+\section*{Special Components}
+\begin{itemize}
+\item \textbf{IYAL GitHub Repository:} \url{https://github.com/Mohilc/IYAL_model}
+\item \textbf{Ollama Local Inference Engine:} \url{https://ollama.com} (runs on \texttt{http://127.0.0.1:11434})
+\item \textbf{Colab T4 Fine-Tuning Kit:} \texttt{finetune/IYAL\_Colab\_Train\_T4.ipynb} and \texttt{finetune/train\_lora\_dpo.py}
+\item \textbf{ESP32 Firmware & Protocol:} \texttt{esp32/README.md} (HTTP/MQTT sensor and actuator integration)
+\end{itemize}
+
+\end{document}

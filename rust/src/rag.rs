@@ -1,4 +1,4 @@
-//! Persistent Pure-Rust local hybrid RAG (L2-normalized trigram/word vector + lexical overlap).
+//! Persistent Pure-Rust OKF + Hybrid RAG + System-1 Jev-style Reranker & Sufficiency Gate.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -7,12 +7,24 @@ use crate::json::{json_obj, parse_json, JsonValue};
 
 const EMBED_DIM: usize = 256;
 
+#[derive(Debug, Clone, Default)]
+pub struct OkfMeta {
+    pub doc_type: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub trust: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct RagChunk {
     pub source: String,
     pub content: String,
     pub embedding: Vec<f32>,
     pub tokens: HashSet<String>,
+    pub okf_type: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub trust: String,
 }
 
 #[derive(Debug, Clone)]
@@ -20,6 +32,75 @@ pub struct RagHit {
     pub source: String,
     pub snippet: String,
     pub score: f64,
+    pub okf_type: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct JevDecision {
+    pub sufficient: bool,
+    pub confidence: f64,
+    pub doc_type: String,
+    pub hits: Vec<RagHit>,
+}
+
+/// Parse optional OKF YAML frontmatter (`--- ... ---`) and return (OkfMeta, body_without_frontmatter).
+pub fn parse_okf_document(source: &str, raw: &str) -> (OkfMeta, String) {
+    let mut meta = OkfMeta {
+        doc_type: "raw".to_string(),
+        title: Path::new(source)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("note")
+            .to_string(),
+        tags: Vec::new(),
+        trust: "standard".to_string(),
+    };
+
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed = normalized.trim_start();
+    let mut body = normalized.as_str();
+
+    if let Some(after_open) = trimmed.strip_prefix("---\n") {
+        if let Some(end_idx) = after_open.find("\n---") {
+            let yaml_block = &after_open[..end_idx];
+            let rest_start = end_idx + 4;
+            body = after_open[rest_start..].trim_start_matches('\n');
+            for line in yaml_block.lines() {
+                let Some((k, v)) = line.split_once(':') else { continue };
+                let key = k.trim().to_lowercase();
+                let val = v.trim().trim_matches('"').trim_matches('\'');
+                match key.as_str() {
+                    "type" if !val.is_empty() => meta.doc_type = val.to_lowercase(),
+                    "title" if !val.is_empty() => meta.title = val.to_string(),
+                    "trust" if !val.is_empty() => meta.trust = val.to_lowercase(),
+                    "tags" => {
+                        let cleaned = val.trim_start_matches('[').trim_end_matches(']');
+                        meta.tags = cleaned
+                            .split(',')
+                            .map(|t| t.trim().trim_matches('"').trim_matches('\'').to_lowercase())
+                            .filter(|t| !t.is_empty())
+                            .collect();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for line in body.lines() {
+        if let Some(h) = line.trim().strip_prefix("# ") {
+            if meta.doc_type != "raw" || meta.title == Path::new(source).file_stem().and_then(|s| s.to_str()).unwrap_or("note") {
+                let heading = h.trim();
+                if !heading.is_empty() && meta.title == Path::new(source).file_stem().and_then(|s| s.to_str()).unwrap_or("note") {
+                    meta.title = heading.to_string();
+                }
+            }
+            break;
+        }
+    }
+
+    (meta, body.trim().to_string())
 }
 
 fn fnv1a_pair(s: &str) -> (u32, u32) {
@@ -101,7 +182,17 @@ impl LocalRagStore {
                         let source = item.get("source").and_then(|x| x.as_str()).unwrap_or("");
                         let content = item.get("content").and_then(|x| x.as_str()).unwrap_or("");
                         if !content.is_empty() {
-                            store.push_chunk(source, content);
+                            let meta = OkfMeta {
+                                doc_type: item.get("okf_type").and_then(|x| x.as_str()).unwrap_or("raw").to_string(),
+                                title: item.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                                tags: item
+                                    .get("tags")
+                                    .and_then(|x| x.as_array())
+                                    .map(|a| a.iter().filter_map(|t| t.as_str().map(str::to_string)).collect())
+                                    .unwrap_or_default(),
+                                trust: item.get("trust").and_then(|x| x.as_str()).unwrap_or("standard").to_string(),
+                            };
+                            store.push_chunk(source, content, &meta);
                         }
                     }
                 }
@@ -118,7 +209,16 @@ impl LocalRagStore {
         let arr: Vec<JsonValue> = self
             .chunks
             .iter()
-            .map(|c| json_obj([("source", JsonValue::String(c.source.clone())), ("content", JsonValue::String(c.content.clone()))]))
+            .map(|c| {
+                json_obj([
+                    ("source", JsonValue::String(c.source.clone())),
+                    ("content", JsonValue::String(c.content.clone())),
+                    ("okf_type", JsonValue::String(c.okf_type.clone())),
+                    ("title", JsonValue::String(c.title.clone())),
+                    ("trust", JsonValue::String(c.trust.clone())),
+                    ("tags", JsonValue::Array(c.tags.iter().map(|t| JsonValue::String(t.clone())).collect())),
+                ])
+            })
             .collect();
         let root = json_obj([("chunks", JsonValue::Array(arr))]);
         let tmp = PathBuf::from(format!("{}.tmp", path.display()));
@@ -127,7 +227,7 @@ impl LocalRagStore {
         }
     }
 
-    fn push_chunk(&mut self, source: &str, content: &str) {
+    fn push_chunk(&mut self, source: &str, content: &str, meta: &OkfMeta) {
         let embedding = hash_trigram_embed(content);
         let tokens: HashSet<String> = tokenize_content(content).into_iter().collect();
         self.chunks.push(RagChunk {
@@ -135,12 +235,22 @@ impl LocalRagStore {
             content: content.to_string(),
             embedding,
             tokens,
+            okf_type: meta.doc_type.clone(),
+            title: meta.title.clone(),
+            tags: meta.tags.clone(),
+            trust: meta.trust.clone(),
         });
+    }
+
+    pub fn has_source_prefix(&self, prefix: &str) -> bool {
+        let norm_prefix = prefix.replace('\\', "/");
+        self.chunks.iter().any(|c| c.source.replace('\\', "/").contains(&norm_prefix))
     }
 
     pub fn ingest_text(&mut self, source: &str, content: &str) -> usize {
         self.chunks.retain(|c| c.source != source);
-        let trimmed = content.trim();
+        let (meta, body) = parse_okf_document(source, content);
+        let trimmed = body.trim();
         if trimmed.is_empty() {
             self.persist();
             return 0;
@@ -155,7 +265,7 @@ impl LocalRagStore {
             let slice: String = chars[start..end].iter().collect();
             let clean = slice.trim().to_string();
             if !clean.is_empty() {
-                self.push_chunk(source, &clean);
+                self.push_chunk(source, &clean, &meta);
                 added += 1;
             }
             if end >= chars.len() {
@@ -186,7 +296,8 @@ impl LocalRagStore {
         total
     }
 
-    pub fn search(&self, query: &str, top_k: usize) -> Vec<RagHit> {
+    /// Jev-style System-1 retrieval: calibrated logistic reranker + sufficiency gate ("Noul").
+    pub fn search_jev(&self, query: &str, top_k: usize, type_filter: Option<&str>) -> JevDecision {
         let q_tokens = tokenize_content(query);
         let eff_query = if q_tokens.is_empty() {
             query.to_string()
@@ -194,24 +305,57 @@ impl LocalRagStore {
             q_tokens.join(" ")
         };
         let q_vec = hash_trigram_embed(&eff_query);
+        let type_req = type_filter.map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty());
 
         let mut scored: Vec<RagHit> = self
             .chunks
             .iter()
+            .filter(|chunk| match &type_req {
+                Some(tf) => chunk.okf_type == *tf,
+                None => true,
+            })
             .filter_map(|chunk| {
-                let cos = cosine(&q_vec, &chunk.embedding);
+                let cos = cosine(&q_vec, &chunk.embedding).max(0.0);
                 let lex_hits = q_tokens.iter().filter(|t| chunk.tokens.contains(*t)).count();
-                let lex_bonus = if q_tokens.is_empty() {
+                let lex_recall = if q_tokens.is_empty() {
                     0.0
                 } else {
                     (lex_hits as f64) / (q_tokens.len() as f64)
                 };
-                let score = cos * 0.35 + lex_bonus * 0.65;
-                if lex_hits > 0 || cos > 0.08 {
+
+                let title_low = chunk.title.to_lowercase();
+                let meta_hits = q_tokens
+                    .iter()
+                    .filter(|t| {
+                        chunk.tags.iter().any(|tg| tg == *t)
+                            || title_low.contains(t.as_str())
+                            || chunk.okf_type == **t
+                    })
+                    .count();
+                let tag_match = if q_tokens.is_empty() {
+                    0.0
+                } else {
+                    (meta_hits as f64) / (q_tokens.len() as f64)
+                };
+                let okf_prior = if chunk.trust == "canonical" {
+                    1.0
+                } else if chunk.okf_type != "raw" {
+                    0.65
+                } else {
+                    0.25
+                };
+
+                // Calibrated System-1 logistic scoring: p in (0, 1)
+                let z = -1.65 + 2.40 * lex_recall + 1.80 * cos + 1.15 * tag_match + 0.45 * okf_prior;
+                let prob = 1.0 / (1.0 + (-z).exp());
+
+                if (lex_hits > 0 || meta_hits > 0 || cos > 0.10) && prob >= 0.45 {
                     Some(RagHit {
                         source: chunk.source.clone(),
                         snippet: chunk.content.clone(),
-                        score: (score * 10000.0).round() / 10000.0,
+                        score: (prob * 10000.0).round() / 10000.0,
+                        okf_type: chunk.okf_type.clone(),
+                        title: chunk.title.clone(),
                     })
                 } else {
                     None
@@ -221,6 +365,24 @@ impl LocalRagStore {
 
         scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
         scored.truncate(top_k.max(1));
-        scored
+
+        let confidence = scored.first().map(|h| h.score).unwrap_or(0.0);
+        let sufficient = confidence >= 0.56;
+        let doc_type = scored
+            .first()
+            .map(|h| h.okf_type.clone())
+            .unwrap_or_else(|| "general".to_string());
+
+        JevDecision {
+            sufficient,
+            confidence,
+            doc_type,
+            hits: scored,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn search(&self, query: &str, top_k: usize) -> Vec<RagHit> {
+        self.search_jev(query, top_k, None).hits
     }
 }

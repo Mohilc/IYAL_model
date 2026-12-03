@@ -15,6 +15,8 @@ Run on a GPU host (e.g., Google Colab T4 16 GB or local CUDA GPU):
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import inspect
 import shutil
 import subprocess
 import sys
@@ -76,6 +78,28 @@ def write_ollama_modelfile(gguf_path: Path, out_path: Path = Path("finetune/Mode
     return out_path
 
 
+def _build_config(cfg_cls, **kwargs):
+    """Build SFTConfig/DPOConfig safely across trl and transformers versions."""
+    valid = (
+        {f.name for f in dataclasses.fields(cfg_cls)}
+        if dataclasses.is_dataclass(cfg_cls)
+        else set(inspect.signature(cfg_cls.__init__).parameters)
+    )
+    if "max_length" not in valid and "max_seq_length" in valid and "max_length" in kwargs:
+        kwargs["max_seq_length"] = kwargs.pop("max_length")
+    if "eval_strategy" not in valid and "evaluation_strategy" in valid and "eval_strategy" in kwargs:
+        kwargs["evaluation_strategy"] = kwargs.pop("eval_strategy")
+    if "warmup_ratio" not in valid and "warmup_steps" in valid and "warmup_ratio" in kwargs:
+        kwargs.pop("warmup_ratio")
+        kwargs["warmup_steps"] = 10
+    return cfg_cls(**{k: v for k, v in kwargs.items() if k in valid})
+
+
+def _tok_kwarg(trainer_cls, tokenizer) -> dict:
+    params = inspect.signature(trainer_cls.__init__).parameters
+    return {"processing_class": tokenizer} if "processing_class" in params else {"tokenizer": tokenizer}
+
+
 def train(
     model_id: str,
     data_dir: Path,
@@ -124,7 +148,8 @@ def train(
         )
         sft_train = load_dataset("json", data_files=str(data_dir / "sft_train.jsonl"), split="train")
         sft_val = load_dataset("json", data_files=str(data_dir / "sft_val.jsonl"), split="train")
-        sft_args = SFTConfig(
+        sft_args = _build_config(
+            SFTConfig,
             output_dir=str(sft_out),
             per_device_train_batch_size=2,
             gradient_accumulation_steps=4,
@@ -137,6 +162,7 @@ def train(
             save_strategy="epoch",
             load_best_model_at_end=True,
             logging_steps=5,
+            report_to="none",
         )
         trainer = SFTTrainer(
             model=model,
@@ -144,7 +170,7 @@ def train(
             train_dataset=sft_train,
             eval_dataset=sft_val,
             peft_config=lora_cfg,
-            processing_class=tokenizer,
+            **_tok_kwarg(SFTTrainer, tokenizer),
         )
         trainer.train()
         trainer.save_model(str(sft_out))
@@ -164,7 +190,8 @@ def train(
             quantization_config=bnb_cfg,
             device_map="auto",
         )
-        dpo_args = DPOConfig(
+        dpo_args = _build_config(
+            DPOConfig,
             output_dir=str(dpo_out),
             per_device_train_batch_size=1,
             gradient_accumulation_steps=4,
@@ -173,6 +200,7 @@ def train(
             beta=0.1,
             eval_strategy="epoch",
             logging_steps=5,
+            report_to="none",
         )
         dpo_trainer = DPOTrainer(
             model=dpo_model,
@@ -180,7 +208,7 @@ def train(
             train_dataset=dpo_train,
             eval_dataset=dpo_val,
             peft_config=None if base_for_dpo == str(sft_out) else lora_cfg,
-            processing_class=tokenizer,
+            **_tok_kwarg(DPOTrainer, tokenizer),
         )
         dpo_trainer.train()
         dpo_trainer.save_model(str(dpo_out))
@@ -189,7 +217,12 @@ def train(
     final_adapter = dpo_out if dpo_out.exists() else sft_out
     merged_dir = out_dir / "merged_hf"
     if final_adapter.exists():
-        peft_model = AutoPeftModelForCausalLM.from_pretrained(str(final_adapter), device_map="auto")
+        peft_model = AutoPeftModelForCausalLM.from_pretrained(
+            str(final_adapter),
+            torch_dtype=torch.float16,
+            device_map="auto",
+            trust_remote_code=True,
+        )
         merged = peft_model.merge_and_unload()
         merged.save_pretrained(str(merged_dir))
         tokenizer.save_pretrained(str(merged_dir))

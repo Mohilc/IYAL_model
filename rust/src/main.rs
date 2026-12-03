@@ -353,10 +353,26 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
 
         let mut rag = LocalRagStore::load(tmp.join("rag.json"));
-        assert_eq!(rag.ingest_text("gpio.md", "Room1 cooling fan relay uses GPIO 26."), 1);
+        assert_eq!(
+            rag.ingest_text(
+                "okf_gpio.md",
+                "---\ntype: hardware\ntitle: Room1 Fan Relay\ntags: [esp32, gpio, fan]\ntrust: canonical\n---\nRoom1 cooling fan relay uses GPIO 26."
+            ),
+            1
+        );
         let hits = rag.search("GPIO fan relay pin", 2);
         assert!(!hits.is_empty());
         assert!(hits[0].snippet.contains("GPIO 26"));
+        assert_eq!(hits[0].okf_type, "hardware");
+        assert_eq!(hits[0].title, "Room1 Fan Relay");
+
+        let jev_ok = rag.search_jev("GPIO fan relay pin", 2, Some("hardware"));
+        assert!(jev_ok.sufficient);
+        assert!(jev_ok.confidence >= 0.56);
+        assert_eq!(jev_ok.doc_type, "hardware");
+
+        let jev_miss = rag.search_jev("quantum gravity black hole entropy", 2, None);
+        assert!(!jev_miss.sufficient);
 
         let mut eng = AgentEngine::new(BackendKind::Mock, Path::new("../models/iyal_router_model.json"), Some(&tmp));
         eng.esp32.set_sim_sensor("room1", "temp", 33.5);

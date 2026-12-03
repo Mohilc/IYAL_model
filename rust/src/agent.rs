@@ -63,10 +63,22 @@ impl AgentEngine {
     pub fn new(backend: BackendKind, weights_path: &Path, data_dir: Option<&Path>) -> Self {
         let device = detect_device();
         let recommendation = recommend_model(&device);
-        let rag = match data_dir {
+        let mut rag = match data_dir {
             Some(dir) => LocalRagStore::load(dir.join("iyal_rag.json")),
             None => LocalRagStore::new(),
         };
+        if data_dir.is_some() && !rag.has_source_prefix("knowledge/") {
+            let kdir = if Path::new("knowledge").is_dir() {
+                Some(Path::new("knowledge"))
+            } else if Path::new("../knowledge").is_dir() {
+                Some(Path::new("../knowledge"))
+            } else {
+                None
+            };
+            if let Some(dir) = kdir {
+                let _ = rag.ingest_path(dir);
+            }
+        }
         let mem_path = data_dir
             .map(|d| d.join("iyal_memory.json"))
             .unwrap_or_else(|| PathBuf::from(".edge_ai/iyal_memory.json"));
@@ -151,7 +163,7 @@ impl AgentEngine {
             route.use_thinking = false;
         }
         let nodes = self.esp32.list_nodes();
-        let sys_prompt = build_routed_system_prompt(
+        let mut sys_prompt = build_routed_system_prompt(
             route.route == RouteKind::Direct,
             route.use_thinking,
             self.allow_online,
@@ -159,6 +171,19 @@ impl AgentEngine {
             self.memory.get_summary(session_id),
             &nodes,
         );
+        if self.backend != BackendKind::Mock && !self.rag.chunks.is_empty() {
+            let jev = self.rag.search_jev(user_msg, 2, None);
+            if jev.sufficient && !jev.hits.is_empty() {
+                sys_prompt.push_str(&format!(
+                    "\n\n[OKF+Jev Verified Context | type={} | conf={:.2}]",
+                    jev.doc_type, jev.confidence
+                ));
+                for h in &jev.hits {
+                    let short: String = h.snippet.chars().take(240).collect();
+                    sys_prompt.push_str(&format!("\n- ({}: {}) {}", h.okf_type, h.title, short));
+                }
+            }
+        }
 
         let mut messages = vec![json_obj([
             ("role", JsonValue::String("system".into())),
@@ -393,18 +418,28 @@ impl AgentEngine {
             "search_notes" => {
                 let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                 let top_k = args.get("top_k").and_then(|v| v.as_f64()).unwrap_or(3.0) as usize;
-                let hits = self.rag.search(query, top_k);
-                let arr = hits
+                let type_filter = args.get("type").and_then(|v| v.as_str());
+                let jev = self.rag.search_jev(query, top_k, type_filter);
+                let arr = jev
+                    .hits
                     .into_iter()
                     .map(|h| {
                         json_obj([
                             ("source", JsonValue::String(h.source)),
+                            ("okf_type", JsonValue::String(h.okf_type)),
+                            ("title", JsonValue::String(h.title)),
                             ("snippet", JsonValue::String(h.snippet)),
                             ("score", JsonValue::Number(h.score)),
                         ])
                     })
                     .collect();
-                json_obj([("query", JsonValue::String(query.into())), ("results", JsonValue::Array(arr))])
+                json_obj([
+                    ("query", JsonValue::String(query.into())),
+                    ("sufficient", JsonValue::Bool(jev.sufficient)),
+                    ("confidence", JsonValue::Number(jev.confidence)),
+                    ("doc_type", JsonValue::String(jev.doc_type)),
+                    ("results", JsonValue::Array(arr)),
+                ])
             }
             "web_search" => {
                 if !self.allow_online {
