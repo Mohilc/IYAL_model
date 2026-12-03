@@ -123,12 +123,17 @@ def train(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
+    has_cuda = torch.cuda.is_available()
+    major_cc = torch.cuda.get_device_capability(0)[0] if has_cuda else 0
+    use_bf16 = has_cuda and major_cc >= 8 and torch.cuda.is_bf16_supported()
+    compute_dtype = torch.bfloat16 if use_bf16 else torch.float16
+
     bnb_cfg = None
-    if use_4bit and torch.cuda.is_available():
+    if use_4bit and has_cuda:
         bnb_cfg = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_quant_type="nf4",
-            bnb_4bit_compute_dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16,
+            bnb_4bit_compute_dtype=compute_dtype,
         )
 
     lora_cfg = LoraConfig(
@@ -147,6 +152,7 @@ def train(
         model = AutoModelForCausalLM.from_pretrained(
             model_id,
             trust_remote_code=True,
+            torch_dtype=compute_dtype,
             quantization_config=bnb_cfg,
             device_map="auto",
         )
@@ -162,6 +168,8 @@ def train(
             warmup_ratio=0.1,
             num_train_epochs=4,
             max_length=2048,
+            fp16=has_cuda and not use_bf16,
+            bf16=use_bf16,
             eval_strategy="epoch",
             save_strategy="epoch",
             load_best_model_at_end=True,
@@ -186,11 +194,13 @@ def train(
         dpo_model = AutoPeftModelForCausalLM.from_pretrained(
             base_for_dpo,
             is_trainable=True,
+            torch_dtype=compute_dtype,
             quantization_config=bnb_cfg,
             device_map="auto",
         ) if base_for_dpo == str(sft_out) else AutoModelForCausalLM.from_pretrained(
             base_for_dpo,
             trust_remote_code=True,
+            torch_dtype=compute_dtype,
             quantization_config=bnb_cfg,
             device_map="auto",
         )
@@ -202,6 +212,8 @@ def train(
             learning_rate=5e-5,
             num_train_epochs=3,
             beta=0.1,
+            fp16=has_cuda and not use_bf16,
+            bf16=use_bf16,
             eval_strategy="epoch",
             logging_steps=5,
             report_to="none",
