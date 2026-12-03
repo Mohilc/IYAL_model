@@ -110,10 +110,14 @@ def train(
     llama_cpp_dir: Path | None = None,
 ) -> None:
     import torch
+    import datasets
     from datasets import load_dataset
     from peft import AutoPeftModelForCausalLM, LoraConfig
     from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
     from trl import DPOConfig, DPOTrainer, SFTConfig, SFTTrainer
+
+    # Prevent HuggingFace datasets from dill-pickling large Qwen tokenizers during map() fingerprinting
+    datasets.disable_caching()
 
     tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
     if tokenizer.pad_token is None:
