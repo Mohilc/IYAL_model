@@ -242,9 +242,10 @@
       <h3>Model & Runtime <span id="ollama-dot" class="pill">-</span></h3>
       <div class="row" style="margin-bottom:6px;">
         <select id="backend-select" aria-label="Backend">
-          <option value="mock">Mock (Instant Test)</option>
+          <option value="symbolic">Tiny Symbolic (&lt;2 MB, Instant 1ms)</option>
           <option value="ollama">Ollama (Local HTTP)</option>
           <option value="llama_server">llama-server (GGUF)</option>
+          <option value="mock">Mock (Test Parity)</option>
         </select>
       </div>
       <div class="row" style="justify-content:space-between; margin:4px 0;">

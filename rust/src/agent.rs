@@ -17,6 +17,7 @@ use crate::schema::{parse_agent_turn, AGENT_GBNF_GRAMMAR};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
     Mock,
+    Symbolic,
     Ollama,
     LlamaServer,
 }
@@ -102,6 +103,7 @@ impl AgentEngine {
             backend,
             model_name: match backend {
                 BackendKind::Mock => format!("rust-mock-{}", recommendation.primary_model),
+                BackendKind::Symbolic => "tiny-symbolic-fsm".into(),
                 BackendKind::Ollama => recommendation.ollama_tag.into(),
                 BackendKind::LlamaServer => "local-gguf".into(),
             },
@@ -125,6 +127,7 @@ impl AgentEngine {
     pub fn backend_name(&self) -> &'static str {
         match self.backend {
             BackendKind::Mock => "rust-mock",
+            BackendKind::Symbolic => "rust-symbolic",
             BackendKind::Ollama => "rust-ollama",
             BackendKind::LlamaServer => "rust-llama-server",
         }
@@ -162,6 +165,41 @@ impl AgentEngine {
         if self.thinking_mode == "auto" && self.recommendation.thinking_default == "off" {
             route.use_thinking = false;
         }
+
+        if self.backend != BackendKind::Mock {
+            if let Some((sym_steps, sym_tools, sym_ans)) =
+                self.try_symbolic_plan(user_msg, &mut confirm, &mut on_step)
+            {
+                first_token_ms = Some((t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0);
+                if let Some(cb) = on_token.as_deref_mut() {
+                    cb(&sym_ans);
+                }
+                if self.rag.path.is_some() {
+                    self.memory.add_turn(session_id, "user", user_msg);
+                    self.memory.add_turn(session_id, "assistant", &sym_ans);
+                    self.memory.maybe_summarize(session_id, 2600, 4);
+                }
+                let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+                return AgentResult {
+                    final_answer: sym_ans,
+                    route,
+                    steps: sym_steps,
+                    tool_calls_made: sym_tools,
+                    latency_ms: elapsed_ms,
+                    ttft_ms: first_token_ms.unwrap_or(elapsed_ms),
+                    tokens_per_sec: 0.0,
+                };
+            }
+        }
+        let jev_hit = if self.backend != BackendKind::Mock && !self.rag.chunks.is_empty() {
+            Some(self.rag.search_jev(user_msg, 2, None))
+        } else {
+            None
+        };
+        if jev_hit.as_ref().is_some_and(|j| j.sufficient && (j.confidence >= 0.65 || route.route == RouteKind::Tool)) {
+            // Context already grounded by OKF+Jev: skip heavy tool schemas to save tokens and prevent spurious tool calls.
+            route.route = RouteKind::Direct;
+        }
         let nodes = self.esp32.list_nodes();
         let mut sys_prompt = build_routed_system_prompt(
             route.route == RouteKind::Direct,
@@ -171,8 +209,7 @@ impl AgentEngine {
             self.memory.get_summary(session_id),
             &nodes,
         );
-        if self.backend != BackendKind::Mock && !self.rag.chunks.is_empty() {
-            let jev = self.rag.search_jev(user_msg, 2, None);
+        if let Some(jev) = jev_hit {
             if jev.sufficient && !jev.hits.is_empty() {
                 sys_prompt.push_str(&format!(
                     "\n\n[OKF+Jev Verified Context | type={} | conf={:.2}]",
@@ -394,7 +431,312 @@ impl AgentEngine {
                 }
                 (raw, None)
             }
+            BackendKind::Symbolic => {
+                let msg = "Tiny Symbolic mode (<2 MB) handles tools, math, memory, ESP32, and OKF facts instantly; select Ollama or GGUF for open-ended chat.";
+                on_tok(msg);
+                (json_obj([("final", JsonValue::String(msg.into()))]).to_json_string(), None)
+            }
         }
+    }
+
+    fn run_tool_step(
+        &mut self,
+        step_idx: usize,
+        tool: &str,
+        args: JsonValue,
+        confirm: &mut Option<&mut ConfirmationFn>,
+        on_step: &mut Option<&mut StepFn>,
+        steps: &mut Vec<AgentStep>,
+    ) -> JsonValue {
+        let res = self.execute_tool(tool, &args, confirm.as_deref_mut());
+        if let Some(cb) = on_step.as_deref_mut() {
+            cb(step_idx, tool, &args, &res);
+        }
+        steps.push(AgentStep {
+            step: step_idx,
+            tool: Some(tool.to_string()),
+            args: Some(args),
+            tool_result: Some(res.clone()),
+            final_text: None,
+            repaired_json: false,
+        });
+        res
+    }
+
+    /// Finite-State Neuro-Symbolic planner: solves unambiguous tools/chains in <1 ms with 0 LLM tokens.
+    fn try_symbolic_plan(
+        &mut self,
+        user_msg: &str,
+        confirm: &mut Option<&mut ConfirmationFn>,
+        on_step: &mut Option<&mut StepFn>,
+    ) -> Option<(Vec<AgentStep>, usize, String)> {
+        let lower = user_msg.trim().to_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        let mut steps = Vec::new();
+        let mut tools = 0usize;
+
+        let is_doc_or_explain = lower.contains("gpio")
+            || lower.contains("pin")
+            || lower.contains("wiring")
+            || lower.contains("diagram")
+            || lower.starts_with("explain ")
+            || lower.starts_with("why ")
+            || lower.starts_with("how does ")
+            || lower.starts_with("compare ")
+            || lower.starts_with("define ")
+            || lower.starts_with("summarize ");
+
+        // State A: Multi-step ESP32 sensor read + arithmetic chain
+        let mentions_sensor = lower.contains("room1") && (lower.contains("temp") || lower.contains("humidity") || lower.contains("battery"));
+        let has_chain_op = ["multiply", "times", "divide", "add ", "plus ", "minus ", "subtract", " * ", " / ", " + "]
+            .iter()
+            .any(|k| lower.contains(k));
+        if mentions_sensor && has_chain_op && !is_doc_or_explain {
+            if let Some(rhs) = extract_last_number(&lower) {
+                let sensor = if lower.contains("humidity") { "humidity" } else if lower.contains("battery") { "battery" } else { "temp" };
+                let r1 = self.run_tool_step(
+                    1,
+                    "esp32_control",
+                    json_obj([("action", JsonValue::String("read".into())), ("node", JsonValue::String("room1".into())), ("target", JsonValue::String(sensor.into()))]),
+                    confirm,
+                    on_step,
+                    &mut steps,
+                );
+                tools += 1;
+                if let Some(val) = r1.get("value").and_then(|v| v.as_f64()) {
+                    let op = if lower.contains("multiply") || lower.contains("times") || lower.contains(" * ") {
+                        "*"
+                    } else if lower.contains("divide") || lower.contains(" / ") {
+                        "/"
+                    } else if lower.contains("subtract") || lower.contains("minus") {
+                        "-"
+                    } else {
+                        "+"
+                    };
+                    let expr = format!("{val} {op} {rhs}");
+                    let r2 = self.run_tool_step(
+                        2,
+                        "calculator",
+                        json_obj([("expression", JsonValue::String(expr.clone()))]),
+                        confirm,
+                        on_step,
+                        &mut steps,
+                    );
+                    tools += 1;
+                    if let Some(ans_num) = r2.get("result").and_then(|v| v.as_f64()) {
+                        let unit = r1.get("unit").and_then(|u| u.as_str()).unwrap_or("");
+                        let ans = format!("room1 {sensor} is {val}{unit}, and {expr} = {ans_num}.");
+                        steps.push(AgentStep { step: 3, tool: None, args: None, tool_result: None, final_text: Some(ans.clone()), repaired_json: false });
+                        return Some((steps, tools, ans));
+                    }
+                }
+            }
+        }
+
+        // State B: Conditional ESP32 automation ("If room1 temp is above/below X then turn on/off fan/heater/led")
+        if lower.contains("if ") && (lower.contains("room1") || lower.contains("temp") || lower.contains("humidity"))
+            && ["fan", "heater", "relay", "led", "lock", "motor"].iter().any(|d| lower.contains(d))
+        {
+            let sensor = if lower.contains("humidity") { "humidity" } else { "temp" };
+            let r1 = self.run_tool_step(
+                1,
+                "esp32_control",
+                json_obj([("action", JsonValue::String("read".into())), ("node", JsonValue::String("room1".into())), ("target", JsonValue::String(sensor.into()))]),
+                confirm,
+                on_step,
+                &mut steps,
+            );
+            tools += 1;
+            let cur = r1.get("value").and_then(|v| v.as_f64()).unwrap_or(25.0);
+            let thresh = extract_last_number(&lower).unwrap_or(30.0);
+            let is_below = lower.contains("below") || lower.contains("under") || lower.contains('<');
+            let triggered = if is_below { cur < thresh } else { cur > thresh };
+            if triggered {
+                let dev = if lower.contains("heater") { "heater" } else if lower.contains("relay") { "relay" } else if lower.contains("led") { "led" } else { "fan" };
+                let desired = if lower.contains("turn off") || lower.contains("switch off") { 0.0 } else { 1.0 };
+                let r2 = self.run_tool_step(
+                    2,
+                    "esp32_control",
+                    json_obj([
+                        ("action", JsonValue::String("write".into())),
+                        ("node", JsonValue::String("room1".into())),
+                        ("target", JsonValue::String(dev.into())),
+                        ("value", JsonValue::Number(desired)),
+                    ]),
+                    confirm,
+                    on_step,
+                    &mut steps,
+                );
+                tools += 1;
+                let msg = if r2.get("status").and_then(|s| s.as_str()) == Some("confirmation_required") {
+                    format!("Action awaiting confirmation: {}", r2.get("reason").and_then(|s| s.as_str()).unwrap_or("confirm required"))
+                } else {
+                    format!("room1 {sensor} is {cur}, so I set {dev} to {desired}.")
+                };
+                steps.push(AgentStep { step: 3, tool: None, args: None, tool_result: None, final_text: Some(msg.clone()), repaired_json: false });
+                return Some((steps, tools, msg));
+            }
+            let msg = format!("room1 {sensor} is {cur} (threshold {thresh}), no switch needed.");
+            steps.push(AgentStep { step: 2, tool: None, args: None, tool_result: None, final_text: Some(msg.clone()), repaired_json: false });
+            return Some((steps, tools, msg));
+        }
+
+        // State C: Standalone safe AST calculator
+        if !lower.contains("if ") && (lower.contains("calculate") || lower.contains("compute") || lower.contains("sqrt(") || has_math_op(user_msg)) {
+            let expr = extract_math_expr(user_msg);
+            if !expr.is_empty() && safe_eval_math(&expr).is_ok() {
+                let r1 = self.run_tool_step(1, "calculator", json_obj([("expression", JsonValue::String(expr.clone()))]), confirm, on_step, &mut steps);
+                tools += 1;
+                if let Some(num) = r1.get("result").and_then(|v| v.as_f64()) {
+                    let msg = format!("The result of {expr} is {num}.");
+                    steps.push(AgentStep { step: 2, tool: None, args: None, tool_result: None, final_text: Some(msg.clone()), repaired_json: false });
+                    return Some((steps, tools, msg));
+                }
+            }
+        }
+
+        // State D: Direct ESP32 sensor read or actuator control
+        if !is_doc_or_explain
+            && ["esp32", "room1", "sensor", "temp", "humidity", "battery", "fan", "led", "relay", "heater", "lock", "motor"]
+                .iter()
+                .any(|k| lower.contains(k))
+        {
+            let target = if lower.contains("humidity") {
+                "humidity"
+            } else if lower.contains("battery") {
+                "battery"
+            } else if lower.contains("heater") {
+                "heater"
+            } else if lower.contains("relay") {
+                "relay"
+            } else if lower.contains("led") {
+                "led"
+            } else if lower.contains("fan") {
+                "fan"
+            } else if lower.contains("lock") {
+                "lock"
+            } else {
+                "temp"
+            };
+            let is_write = lower.contains("turn on")
+                || lower.contains("turn off")
+                || lower.contains("switch on")
+                || lower.contains("switch off")
+                || lower.contains("unlock")
+                || lower.contains("start the");
+            let action = if is_write { "write" } else { "read" };
+            let val = if lower.contains("off") { 0.0 } else { 1.0 };
+            let args = if is_write {
+                json_obj([
+                    ("action", JsonValue::String("write".into())),
+                    ("node", JsonValue::String("room1".into())),
+                    ("target", JsonValue::String(target.into())),
+                    ("value", JsonValue::Number(val)),
+                ])
+            } else {
+                json_obj([
+                    ("action", JsonValue::String(action.into())),
+                    ("node", JsonValue::String("room1".into())),
+                    ("target", JsonValue::String(target.into())),
+                ])
+            };
+            let r1 = self.run_tool_step(1, "esp32_control", args, confirm, on_step, &mut steps);
+            tools += 1;
+            let msg = if r1.get("status").and_then(|s| s.as_str()) == Some("confirmation_required") {
+                format!("Action awaiting confirmation: {}", r1.get("reason").and_then(|s| s.as_str()).unwrap_or("confirm required"))
+            } else if let Some(v) = r1.get("value").and_then(|x| x.as_f64()) {
+                let unit = r1.get("unit").and_then(|u| u.as_str()).unwrap_or("");
+                if is_write {
+                    format!("Set room1 {target} to {v}.")
+                } else {
+                    format!("room1 {target} is {v}{unit}.")
+                }
+            } else {
+                format!("Done: {}", r1.to_json_string())
+            };
+            steps.push(AgentStep { step: 2, tool: None, args: None, tool_result: None, final_text: Some(msg.clone()), repaired_json: false });
+            return Some((steps, tools, msg));
+        }
+
+        // State E: Generalized memory save / recall / list
+        if let Some((act, key, val)) = extract_memory_command(user_msg) {
+            let mut a = vec![("action", JsonValue::String(act.clone()))];
+            if !key.is_empty() {
+                a.push(("key", JsonValue::String(key.clone())));
+            }
+            if !val.is_empty() {
+                a.push(("value", JsonValue::String(val.clone())));
+            }
+            let r1 = self.run_tool_step(1, "memory_store", json_obj(a), confirm, on_step, &mut steps);
+            tools += 1;
+            let msg = if act == "list" {
+                format!("Saved memory: {}", r1.get("facts").map(|f| f.to_json_string()).unwrap_or_else(|| "{}".into()))
+            } else if act == "get" {
+                let got = r1.get("value").and_then(|v| v.as_str()).unwrap_or("not set");
+                format!("Your saved {key} is {got}.")
+            } else {
+                format!("Saved {key} = {val} in memory.")
+            };
+            steps.push(AgentStep { step: 2, tool: None, args: None, tool_result: None, final_text: Some(msg.clone()), repaired_json: false });
+            return Some((steps, tools, msg));
+        }
+
+        // State F: Datetime, explicit note search, offline web gate
+        if lower.contains("what time") || lower.contains("current time") || lower.contains("today's date") || lower.contains("date and time") {
+            let tz = if lower.contains("utc") { "UTC" } else if lower.contains("kolkata") { "Asia/Kolkata" } else { "local" };
+            let r1 = self.run_tool_step(1, "datetime_now", json_obj([("timezone", JsonValue::String(tz.into()))]), confirm, on_step, &mut steps);
+            tools += 1;
+            let rd = r1.get("readable").and_then(|v| v.as_str()).unwrap_or("unknown");
+            let msg = format!("Current time: {rd}.");
+            steps.push(AgentStep { step: 2, tool: None, args: None, tool_result: None, final_text: Some(msg.clone()), repaired_json: false });
+            return Some((steps, tools, msg));
+        }
+        if !self.allow_online && (lower.contains("search online") || lower.contains("web search")) {
+            let _ = self.run_tool_step(1, "web_search", json_obj([("query", JsonValue::String(user_msg.into()))]), confirm, on_step, &mut steps);
+            tools += 1;
+            let msg = "Web search is disabled in offline privacy mode.".to_string();
+            steps.push(AgentStep { step: 2, tool: None, args: None, tool_result: None, final_text: Some(msg.clone()), repaired_json: false });
+            return Some((steps, tools, msg));
+        }
+        if lower.contains("my note") || lower.contains("my doc") || lower.contains("search notes") {
+            let r1 = self.run_tool_step(
+                1,
+                "search_notes",
+                json_obj([("query", JsonValue::String(user_msg.into())), ("top_k", JsonValue::Number(2.0))]),
+                confirm,
+                on_step,
+                &mut steps,
+            );
+            tools += 1;
+            let msg = if let Some(first) = r1.get("results").and_then(|v| v.as_array()).and_then(|a| a.first()) {
+                let title = first.get("title").and_then(|v| v.as_str()).unwrap_or("note");
+                let snip = first.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
+                format!("[{title}] {}", snip.chars().take(260).collect::<String>())
+            } else {
+                "No matching local notes were found.".to_string()
+            };
+            steps.push(AgentStep { step: 2, tool: None, args: None, tool_result: None, final_text: Some(msg.clone()), repaired_json: false });
+            return Some((steps, tools, msg));
+        }
+
+        // State G (Symbolic-only mode): answer OKF+Jev canonical docs or greetings with zero LLM
+        if self.backend == BackendKind::Symbolic {
+            if lower.contains("who are you") || lower.contains("your name") || matches!(lower.trim_end_matches('!'), "hi" | "hello" | "hey") {
+                return Some((steps, tools, "I am IYAL running in Tiny Neuro-Symbolic mode (<2 MB, instant zero-LLM execution).".into()));
+            }
+            if !self.rag.chunks.is_empty() {
+                let jev = self.rag.search_jev(user_msg, 1, None);
+                if jev.sufficient {
+                    if let Some(hit) = jev.hits.first() {
+                        return Some((steps, tools, format!("[OKF+Jev: {}] {}", hit.title, hit.snippet.chars().take(280).collect::<String>())));
+                    }
+                }
+            }
+        }
+
+        None
     }
 
     fn execute_tool(&mut self, name: &str, args: &JsonValue, confirm: Option<&mut ConfirmationFn>) -> JsonValue {
@@ -661,7 +1003,10 @@ fn has_math_op(s: &str) -> bool {
 }
 
 fn extract_math_expr(s: &str) -> String {
-    let cleaned = s.replace("Calculate", "").replace("calculate", "").replace("Compute", "").replace("compute", "");
+    let mut cleaned = s.to_string();
+    for kw in ["Calculate", "calculate", "Compute", "compute", "Evaluate", "evaluate", "What is", "what is", "How much is", "how much is", "Find", "find"] {
+        cleaned = cleaned.replace(kw, "");
+    }
     let stop = cleaned.find(" and ").unwrap_or(cleaned.len());
     cleaned[..stop]
         .chars()
@@ -669,6 +1014,46 @@ fn extract_math_expr(s: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+fn extract_memory_command(user_msg: &str) -> Option<(String, String, String)> {
+    let trimmed = user_msg.trim();
+    let lower = trimmed.to_lowercase();
+    if lower.contains("list memory") || lower.contains("show memory") || lower.contains("what do you remember") {
+        return Some(("list".into(), String::new(), String::new()));
+    }
+    if lower.contains("what is my ") || lower.contains("recall my ") {
+        let marker = if lower.contains("what is my ") { "what is my " } else { "recall my " };
+        if let Some(pos) = lower.find(marker) {
+            let rest = trimmed[pos + marker.len()..].trim().trim_end_matches(&['?', '.', '!'][..]).trim();
+            if !rest.is_empty() && rest.len() <= 48 {
+                let norm_key = rest.to_lowercase().split_whitespace().collect::<Vec<_>>().join("_");
+                let key = if norm_key == "name" { "user_name".into() } else { norm_key };
+                return Some(("get".into(), key, String::new()));
+            }
+        }
+    }
+    if lower.starts_with("remember") || lower.starts_with("save ") || lower.contains("my name is ") {
+        if let Some(pos) = lower.find("my ") {
+            let after_my = &trimmed[pos + 3..];
+            if let Some(is_pos) = after_my.to_lowercase().find(" is ") {
+                let raw_key = after_my[..is_pos].trim().to_lowercase();
+                let raw_val = after_my[is_pos + 4..].trim().trim_end_matches(&['.', '!'][..]).trim();
+                if !raw_key.is_empty() && !raw_val.is_empty() && raw_key.len() <= 40 {
+                    let norm_key = raw_key.split_whitespace().collect::<Vec<_>>().join("_");
+                    let key = if norm_key == "name" { "user_name".into() } else { norm_key };
+                    return Some(("save".into(), key, raw_val.to_string()));
+                }
+            }
+        }
+        if lower.contains("my name is ") {
+            let val = trimmed[lower.find("my name is ").unwrap() + 11..].trim().trim_end_matches('.');
+            if !val.is_empty() {
+                return Some(("save".into(), "user_name".into(), val.to_string()));
+            }
+        }
+    }
+    None
 }
 
 fn extract_last_number(s: &str) -> Option<f64> {

@@ -337,7 +337,7 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                 "backend",
                 json_obj([
                     ("name", JsonValue::String(eng.backend_name().into())),
-                    ("kind", JsonValue::String(match eng.backend { BackendKind::Mock => "mock", BackendKind::Ollama => "ollama", BackendKind::LlamaServer => "llama_server" }.into())),
+                    ("kind", JsonValue::String(backend_kind_str(eng.backend).into())),
                     ("model", JsonValue::String(eng.model_name.clone())),
                     ("endpoint", JsonValue::String(eng.endpoint_url.clone())),
                 ]),
@@ -367,11 +367,10 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
         let mut eng = state.engine.lock().unwrap();
         if let Some(bk) = req_json.get("backend").and_then(|v| v.as_str()) {
-            eng.backend = match bk {
-                "ollama" => BackendKind::Ollama,
-                "llama_server" | "llamacpp" => BackendKind::LlamaServer,
-                _ => BackendKind::Mock,
-            };
+            eng.backend = parse_backend_kind(bk, BackendKind::Mock);
+            if eng.backend == BackendKind::Symbolic && req_json.get("model").is_none() {
+                eng.model_name = "tiny-symbolic-fsm".into();
+            }
             if req_json.get("endpoint").is_none() {
                 eng.endpoint_url = match eng.backend {
                     BackendKind::LlamaServer => "http://127.0.0.1:8080".into(),
@@ -664,14 +663,7 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             ("ollama_endpoint", JsonValue::String(ollama_url)),
             (
                 "active_backend",
-                JsonValue::String(
-                    match active_backend {
-                        BackendKind::Mock => "mock",
-                        BackendKind::Ollama => "ollama",
-                        BackendKind::LlamaServer => "llama_server",
-                    }
-                    .into(),
-                ),
+                JsonValue::String(backend_kind_str(active_backend).into()),
             ),
             ("active_model", JsonValue::String(active_model)),
             ("recommended_tag", JsonValue::String(rec_tag.into())),
@@ -701,21 +693,13 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         }
         let backend_str = req_json.get("backend").and_then(|v| v.as_str()).unwrap_or("ollama");
         let mut eng = state.engine.lock().unwrap();
-        eng.backend = match backend_str {
-            "mock" => BackendKind::Mock,
-            "llama_server" | "llamacpp" => BackendKind::LlamaServer,
-            _ => BackendKind::Ollama,
-        };
+        eng.backend = parse_backend_kind(backend_str, BackendKind::Ollama);
         eng.endpoint_url = match eng.backend {
             BackendKind::LlamaServer => "http://127.0.0.1:8080".into(),
             _ => ollama_base_url(&eng.endpoint_url, eng.backend),
         };
         eng.model_name = model.to_string();
-        let kind_str = match eng.backend {
-            BackendKind::Mock => "mock",
-            BackendKind::Ollama => "ollama",
-            BackendKind::LlamaServer => "llama_server",
-        };
+        let kind_str = backend_kind_str(eng.backend);
         let ok = json_obj([
             ("status", JsonValue::String("ok".into())),
             ("kind", JsonValue::String(kind_str.into())),
@@ -826,6 +810,25 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     }
 
     write_http(&mut stream, 404, "application/json", b"{\"error\":\"not_found\"}");
+}
+
+fn backend_kind_str(b: BackendKind) -> &'static str {
+    match b {
+        BackendKind::Mock => "mock",
+        BackendKind::Symbolic => "symbolic",
+        BackendKind::Ollama => "ollama",
+        BackendKind::LlamaServer => "llama_server",
+    }
+}
+
+fn parse_backend_kind(s: &str, default: BackendKind) -> BackendKind {
+    match s {
+        "mock" => BackendKind::Mock,
+        "symbolic" | "tiny" => BackendKind::Symbolic,
+        "ollama" => BackendKind::Ollama,
+        "llama_server" | "llamacpp" => BackendKind::LlamaServer,
+        _ => default,
+    }
 }
 
 fn is_valid_model_tag(tag: &str) -> bool {

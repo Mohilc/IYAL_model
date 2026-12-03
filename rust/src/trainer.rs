@@ -211,9 +211,12 @@ pub fn generate_datasets(out_dir: &Path) -> Result<JsonValue, String> {
 
     let mem_cases = [
         ("Remember that my name is Mohil.", "save", "user_name", "Mohil", "Saved your name as Mohil."),
+        ("Remember that my favorite language is Rust.", "save", "favorite_language", "Rust", "Saved favorite_language = Rust."),
+        ("Remember my city is Kochi.", "save", "city", "Kochi", "Saved city = Kochi."),
         ("Save preference: preferred temperature unit is Celsius.", "save", "temp_unit", "Celsius", "Saved temperature unit Celsius."),
         ("Remember that room1 is the study room.", "save", "room1_alias", "study room", "Saved room1 as study room."),
         ("What is my name?", "get", "user_name", "Mohil", "Your saved name is Mohil."),
+        ("What is my favorite language?", "get", "favorite_language", "Rust", "Your saved favorite_language is Rust."),
         ("Recall my preferred temperature unit.", "get", "temp_unit", "Celsius", "Your preferred temperature unit is Celsius."),
         ("List memory facts.", "list", "", "", "Here are your saved memory facts."),
     ];
@@ -230,6 +233,7 @@ pub fn generate_datasets(out_dir: &Path) -> Result<JsonValue, String> {
 
     let esp_cases = [
         ("Read room1 temperature sensor.", "read", "room1", "temp", 0.0, 29.4, "Room1 temp is 29.4°C."),
+        ("What is the temperature in room1 right now?", "read", "room1", "temp", 0.0, 27.8, "Room1 temp is 27.8°C."),
         ("Check humidity in room1.", "read", "room1", "humidity", 0.0, 54.0, "Room1 humidity is 54%."),
         ("Check room1 battery level.", "read", "room1", "battery", 0.0, 96.0, "Room1 battery is 96%."),
         ("Turn on the LED in room1.", "write", "room1", "led", 1.0, 1.0, "Turned on room1 LED."),

@@ -297,6 +297,7 @@ pub struct CatalogModel {
 
 pub fn list_model_catalog(prof: &DeviceProfile) -> Vec<CatalogModel> {
     let entries: &[(&str, &str, f64, f64, f64, &str)] = &[
+        ("smollm2:135m", "SmolLM2 135M (Nano ~100MB)", 0.10, 0.5, 0.2, "Smallest downloadable generative LLM"),
         ("qwen3:0.6b", "Qwen3 0.6B (Ultra-Light)", 0.55, 1.5, 0.5, "Fastest CPU chat & simple tools"),
         ("qwen3.5:0.8b", "Qwen3.5 0.8B (Recommended <2GB free)", 1.3, 2.0, 0.7, "Balanced on-device chat & tool calling"),
         ("minicpm5:1b", "MiniCPM5 1B (Mobile / Pi)", 1.0, 3.0, 1.4, "Compact native tool calling & long context"),
@@ -311,7 +312,7 @@ pub fn list_model_catalog(prof: &DeviceProfile) -> Vec<CatalogModel> {
         .map(|&(tag, label, size_gb, min_tot, ideal_avail, role)| {
             let (compat, fits) = if prof.total_ram_gb < min_tot {
                 ("heavy", false)
-            } else if prof.available_ram_gb >= ideal_avail || (tag == "qwen3:0.6b" || tag == "qwen3.5:0.8b") {
+            } else if prof.available_ram_gb >= ideal_avail || matches!(tag, "smollm2:135m" | "qwen3:0.6b" | "qwen3.5:0.8b") {
                 ("optimal", true)
             } else {
                 ("tight", true)

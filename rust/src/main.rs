@@ -137,6 +137,7 @@ fn main() {
     let (backend, auto_model) = match backend_arg.as_str() {
         "ollama" => (BackendKind::Ollama, None),
         "llama_server" | "llamacpp" => (BackendKind::LlamaServer, None),
+        "symbolic" | "tiny" => (BackendKind::Symbolic, None),
         "mock" => (BackendKind::Mock, None),
         _ => {
             // Only probe live HTTP daemons for commands that run inference
@@ -492,5 +493,41 @@ mod tests {
 
         let bench = run_benchmark(Path::new("../benchmarks/prompts_50.json"), BackendKind::Mock, None);
         assert_eq!(bench.get("passed").and_then(|v| v.as_f64()), Some(50.0));
+    }
+
+    #[test]
+    fn test_tiny_neuro_symbolic_engine() {
+        let mut sym = AgentEngine::new(BackendKind::Symbolic, Path::new("../models/iyal_router_model.json"), None);
+        assert_eq!(sym.backend_name(), "rust-symbolic");
+
+        // Exact math
+        let m = sym.run("Calculate (245 * 18) + 912");
+        assert_eq!(m.tool_calls_made, 1);
+        assert!(m.final_answer.contains("5322"));
+
+        // Natural ESP32 read + 2-step read & math chain
+        sym.esp32.set_sim_sensor("room1", "temp", 32.4);
+        let r = sym.run("What is the temperature in room1 right now?");
+        assert_eq!(r.tool_calls_made, 1);
+        assert!(r.final_answer.contains("32.4"));
+
+        let c = sym.run("Get room1 temperature and multiply it by 2.");
+        assert_eq!(c.tool_calls_made, 2);
+        assert!(c.final_answer.contains("64.8"));
+
+        // Generalized memory save & get
+        let ms = sym.run("Remember that my favorite language is Rust.");
+        assert_eq!(ms.tool_calls_made, 1);
+        let mg = sym.run("What is my favorite language?");
+        assert!(mg.final_answer.contains("Rust"));
+
+        // Safety confirm gate still enforced
+        let denied = sym.run("Turn on the heater in room1.");
+        assert!(denied.final_answer.to_lowercase().contains("confirmation"));
+
+        // OKF + Jev knowledge lookup
+        let _ = sym.rag.ingest_path(Path::new("../knowledge"));
+        let okf = sym.run("Which GPIO pin controls the room1 cooling fan relay?");
+        assert!(okf.final_answer.contains("GPIO 26"));
     }
 }
