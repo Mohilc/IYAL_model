@@ -3,6 +3,7 @@
 rust/.edge_ai/
 rust/target/
 models/*.gguf
+models/*.iyal
 finetune/data/
 finetune/checkpoints/
 finetune/__pycache__/

@@ -6,18 +6,22 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::esp32::{ConfirmationFn, Esp32Bridge, StepFn, TokenFn};
 use crate::hardware::{detect_device, recommend_model, DeviceProfile, ModelRecommendation};
 use crate::http::http_post_stream;
+use crate::inference::{NativeTransformer, SamplingConfig};
 use crate::json::{json_obj, parse_json, JsonValue};
 use crate::math::safe_eval_math;
 use crate::memory::MemoryStore;
+use crate::model::ModelRegistry;
 use crate::prompts::build_routed_system_prompt;
 use crate::rag::LocalRagStore;
 use crate::router::{HybridRouter, RouteDecision, RouteKind};
 use crate::schema::{parse_agent_turn, AGENT_GBNF_GRAMMAR};
+use crate::tokenizer::BpeTokenizer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
     Mock,
     Symbolic,
+    Native,
     Ollama,
     LlamaServer,
 }
@@ -58,6 +62,8 @@ pub struct AgentEngine {
     pub rag: LocalRagStore,
     pub memory: MemoryStore,
     pub esp32: Esp32Bridge,
+    pub data_dir: Option<PathBuf>,
+    native_cache: Option<(String, NativeTransformer, BpeTokenizer)>,
 }
 
 impl AgentEngine {
@@ -104,6 +110,7 @@ impl AgentEngine {
             model_name: match backend {
                 BackendKind::Mock => format!("rust-mock-{}", recommendation.primary_model),
                 BackendKind::Symbolic => "tiny-symbolic-fsm".into(),
+                BackendKind::Native => "models/iyal-tuned-Q4_K_M.gguf".into(),
                 BackendKind::Ollama => recommendation.ollama_tag.into(),
                 BackendKind::LlamaServer => "local-gguf".into(),
             },
@@ -121,6 +128,8 @@ impl AgentEngine {
             rag,
             memory,
             esp32,
+            data_dir: data_dir.map(Path::to_path_buf),
+            native_cache: None,
         }
     }
 
@@ -128,6 +137,7 @@ impl AgentEngine {
         match self.backend {
             BackendKind::Mock => "rust-mock",
             BackendKind::Symbolic => "rust-symbolic",
+            BackendKind::Native => "rust-native",
             BackendKind::Ollama => "rust-ollama",
             BackendKind::LlamaServer => "rust-llama-server",
         }
@@ -331,7 +341,7 @@ impl AgentEngine {
         }
     }
 
-    fn call_backend<F>(&self, messages: &[JsonValue], user_msg: &str, prior_steps: &[AgentStep], think_on: bool, on_tok: &mut F) -> (String, Option<f64>)
+    fn call_backend<F>(&mut self, messages: &[JsonValue], user_msg: &str, prior_steps: &[AgentStep], think_on: bool, on_tok: &mut F) -> (String, Option<f64>)
     where
         F: FnMut(&str),
     {
@@ -432,9 +442,69 @@ impl AgentEngine {
                 (raw, None)
             }
             BackendKind::Symbolic => {
-                let msg = "Tiny Symbolic mode (<2 MB) handles tools, math, memory, ESP32, and OKF facts instantly; select Ollama or GGUF for open-ended chat.";
+                let msg = "Tiny Symbolic mode (<2 MB) handles tools, math, memory, ESP32, and OKF facts instantly; select Ollama, GGUF, or Native for open-ended chat.";
                 on_tok(msg);
                 (json_obj([("final", JsonValue::String(msg.into()))]).to_json_string(), None)
+            }
+            BackendKind::Native => {
+                // Strictly execute natively in pure Rust; NEVER silently fall back to Ollama.
+                let model_key = self.model_name.clone();
+                let mut resolved = PathBuf::from(&model_key);
+                if !resolved.is_file() {
+                    if let Some(dir) = &self.data_dir {
+                        let reg = ModelRegistry::load(dir);
+                        if let Some(rec) = reg.resolve(&model_key) {
+                            resolved = PathBuf::from(&rec.source_path);
+                        }
+                    }
+                }
+                let need_load = self
+                    .native_cache
+                    .as_ref()
+                    .is_none_or(|(p, _, _)| p != &resolved.to_string_lossy());
+                if need_load {
+                    match NativeTransformer::load_from_path(
+                        &resolved,
+                        self.device.physical_cores.max(1),
+                        Some(self.recommendation.n_ctx.min(2048)),
+                    ) {
+                        Ok((m, tok)) => {
+                            self.native_cache = Some((resolved.to_string_lossy().into_owned(), m, tok));
+                        }
+                        Err(e) => {
+                            let err_msg = format!("Native engine cannot load '{}': {e}", self.model_name);
+                            on_tok(&err_msg);
+                            return (json_obj([("final", JsonValue::String(err_msg))]).to_json_string(), None);
+                        }
+                    }
+                }
+
+                let sys_text = messages
+                    .first()
+                    .and_then(|m| m.get("content"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("You are IYAL.");
+                let t_gen = Instant::now();
+                let (_, model, tok) = self.native_cache.as_mut().unwrap();
+                let prompt = tok.format_chatml(sys_text, user_msg);
+                let samp = SamplingConfig { max_tokens: 128, ..Default::default() };
+                match model.generate(tok, &prompt, &samp, None, |piece| on_tok(piece)) {
+                    Ok((text, cnt)) => {
+                        let secs = t_gen.elapsed().as_secs_f64().max(1e-4);
+                        let tps = (((cnt as f64) / secs) * 100.0).round() / 100.0;
+                        let wrapped = if text.trim().starts_with('{') {
+                            text
+                        } else {
+                            json_obj([("final", JsonValue::String(text))]).to_json_string()
+                        };
+                        (wrapped, Some(tps))
+                    }
+                    Err(e) => {
+                        let err_msg = format!("Native inference error: {e}");
+                        on_tok(&err_msg);
+                        (json_obj([("final", JsonValue::String(err_msg))]).to_json_string(), None)
+                    }
+                }
             }
         }
     }

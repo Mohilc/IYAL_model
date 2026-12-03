@@ -2,11 +2,15 @@
 name = "iyal_rs"
 version = "0.1.0"
 edition = "2021"
-description = "Zero-lag pure-Rust runtime for IYAL on-device LLM agent, trained TF-IDF router, RAG, and ESP32 bridge."
+description = "Zero-dependency pure-Rust AI inference engine, .iyal compiler, router, RAG/OKF, and ReAct agent."
+
+[[bin]]
+name = "iyal"
+path = "src/bin/iyal.rs"
 
 [[bin]]
 name = "iyal-rs"
-path = "src/main.rs"
+path = "src/bin/iyal-rs.rs"
 
 [profile.release]
 opt-level = 3

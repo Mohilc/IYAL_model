@@ -242,10 +242,12 @@ impl<'a> Parser<'a> {
                     _ => return Err("Unknown escape".into()),
                 }
             } else {
-                let s = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| "Invalid UTF-8")?;
-                let ch = s.chars().next().ok_or("Unexpected EOF")?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                let start = self.pos;
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'"' && self.bytes[self.pos] != b'\\' {
+                    self.pos += 1;
+                }
+                let seg = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "Invalid UTF-8")?;
+                out.push_str(seg);
             }
         }
         Err("Unterminated string".into())

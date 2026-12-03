@@ -90,24 +90,36 @@ Measured on **Windows `x86_64`** (`2` physical / `4` logical CPU cores, `7.67 GB
 
 ## Quick Start
 
-### 1. Build & Test (Pure Rust)
+### 1. Build & Test (Pure Rust — Zero External Crates)
 
 ```powershell
 cargo test --manifest-path rust\Cargo.toml
 cargo build --release --manifest-path rust\Cargo.toml
 ```
 
-### 2. Inspect Hardware & Launch Web UI
+### 2. CLI Wrapper & Native `.iyal` Model Manager
 
 ```powershell
-# Show detected RAM, CPU cores, and recommended tier
-.\rust\target\release\iyal-rs.exe hardware
+# Invoke from repository root via safe launcher (or install optionally via scripts\install_path.ps1)
+.\iyal.ps1 --help
+.\iyal.ps1 hardware
 
-# Launch Web UI (or double-click scripts\start_iyal.bat)
-.\rust\target\release\iyal-rs.exe --backend ollama --model qwen3.5:0.8b ui --open
+# Discover local GGUFs, verified Ollama blobs & HF caches, then import, optimize, and compile to .iyal
+.\iyal.ps1 model discover
+.\iyal.ps1 model import models/iyal-tuned-Q4_K_M.gguf
+.\iyal.ps1 model optimize iyal-tuned-Q4_K_M --auto
+.\iyal.ps1 model convert iyal-tuned-Q4_K_M --output models/iyal-tuned.iyal --profile optimized
+.\iyal.ps1 model verify models/iyal-tuned.iyal
 ```
 
-### 3. CLI Modes
+### 3. Launch Web UI & Agent CLI
+
+```powershell
+# Launch Web UI with Native .iyal / Ollama / Symbolic support
+.\iyal.ps1 --backend ollama --model qwen3.5:0.8b ui --open
+```
+
+### 4. Agent Modes
 
 ```powershell
 # Single query with trace
@@ -136,7 +148,11 @@ Served by [`http.rs`](rust/src/http.rs) and [`web/index.html`](web/index.html) (
 | `/api/health` | `GET` | Liveness check |
 | `/api/status` | `GET` | Hardware profile, active backend/model, memory facts, RAG count, Room1 state |
 | `/api/models` | `GET` | Hardware-filtered model catalog, Ollama installed tags, and `models/*.gguf` scan |
-| `/api/models/select` | `POST` | Validate tag and switch active backend/model |
+| `/api/native/models` | `GET` | CPU ISA features, native registry (`model_registry.json`), and local/Ollama/HF discovery |
+| `/api/native/import` | `POST` | Validate and register a local `.gguf` or `.iyal` model without copying weights |
+| `/api/native/optimize` | `POST` | Run live `1/2/4`-thread Scalar vs `AVX2+FMA` GEMV auto-optimization |
+| `/api/native/convert` | `POST` | Compile `.gguf` to verified `.iyal` v1 binary (`FNV1a-64` checksum) |
+| `/api/models/select` | `POST` | Validate tag/path and switch active backend/model |
 | `/api/models/pull` | `POST` | Stream live Ollama model download progress over SSE and auto-activate |
 | `/api/chat` / `/api/chat/stream` | `POST` | Run agent turn (blocking JSON or token/step/confirm SSE stream) |
 | `/api/confirm` | `POST` | Resolve pending human-in-the-loop safety confirmation |

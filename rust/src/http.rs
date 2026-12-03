@@ -3,14 +3,17 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::agent::{run_benchmark, AgentEngine, BackendKind};
+use crate::compiler::{auto_optimize_hardware, compile_gguf_to_iyal, IyalProfile};
 use crate::hardware::list_model_catalog;
 use crate::json::{json_obj, parse_json, JsonValue};
+use crate::model::{discovery::discover_all_models, gguf::parse_gguf, inspect_path_record, ModelRegistry};
+use crate::tensor::CpuFeatures;
 
 pub fn is_local_lan_host(host: &str) -> bool {
     let h = host.trim().to_lowercase();
@@ -348,6 +351,7 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                 ("available_ram_gb", JsonValue::Number(eng.device.available_ram_gb)),
                 ("physical_cores", JsonValue::Number(eng.device.physical_cores as f64)),
                 ("logical_cores", JsonValue::Number(eng.device.logical_cores as f64)),
+                ("cpu_features", JsonValue::String(CpuFeatures::detect().summary())),
             ])),
             ("recommendation", json_obj([
                 ("tier", JsonValue::String(eng.recommendation.tier.as_str().into())),
@@ -687,13 +691,18 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     if method == "POST" && path == "/api/models/select" {
         let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
         let model = req_json.get("model").and_then(|v| v.as_str()).unwrap_or("").trim();
-        if !is_valid_model_tag(model) {
+        let backend_str = req_json.get("backend").and_then(|v| v.as_str()).unwrap_or("ollama");
+        let mut eng = state.engine.lock().unwrap();
+        let target_backend = parse_backend_kind(backend_str, BackendKind::Ollama);
+        let valid_native_path = target_backend == BackendKind::Native
+            && !model.is_empty()
+            && !model.contains('\0')
+            && Path::new(model).is_file();
+        if !valid_native_path && !is_valid_model_tag(model) {
             write_http(&mut stream, 400, "application/json", b"{\"error\":\"invalid_model_tag\"}");
             return;
         }
-        let backend_str = req_json.get("backend").and_then(|v| v.as_str()).unwrap_or("ollama");
-        let mut eng = state.engine.lock().unwrap();
-        eng.backend = parse_backend_kind(backend_str, BackendKind::Ollama);
+        eng.backend = target_backend;
         eng.endpoint_url = match eng.backend {
             BackendKind::LlamaServer => "http://127.0.0.1:8080".into(),
             _ => ollama_base_url(&eng.endpoint_url, eng.backend),
@@ -809,6 +818,130 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         return;
     }
 
+    if method == "GET" && path == "/api/native/models" {
+        let data_dir = {
+            let eng = state.engine.lock().unwrap();
+            eng.data_dir.clone().unwrap_or_else(|| PathBuf::from(".edge_ai"))
+        };
+        let reg = ModelRegistry::load(&data_dir);
+        let disc = discover_all_models(&[])
+            .into_iter()
+            .map(|d| {
+                json_obj([
+                    ("source", JsonValue::String(d.source)),
+                    ("display_name", JsonValue::String(d.display_name)),
+                    ("path", JsonValue::String(d.path.to_string_lossy().into_owned())),
+                    ("size_mb", JsonValue::Number((d.size_bytes as f64) / (1024.0 * 1024.0))),
+                    ("gguf_valid", JsonValue::Bool(d.gguf_valid)),
+                    ("note", JsonValue::String(d.note)),
+                ])
+            })
+            .collect();
+        let reg_arr = reg.models.iter().map(|m| m.to_json()).collect();
+        let payload = json_obj([
+            ("cpu_features", JsonValue::String(CpuFeatures::detect().summary())),
+            ("registry", JsonValue::Array(reg_arr)),
+            ("discovered", JsonValue::Array(disc)),
+        ]);
+        write_http(&mut stream, 200, "application/json; charset=utf-8", payload.to_json_string().as_bytes());
+        return;
+    }
+
+    if method == "POST" && path == "/api/native/import" {
+        let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
+        let raw_path = req_json.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let data_dir = {
+            let eng = state.engine.lock().unwrap();
+            eng.data_dir.clone().unwrap_or_else(|| PathBuf::from(".edge_ai"))
+        };
+        match inspect_path_record(Path::new(raw_path)) {
+            Ok(rec) => {
+                let mut reg = ModelRegistry::load(&data_dir);
+                let out = rec.to_json();
+                reg.upsert(rec);
+                let _ = reg.save();
+                write_http(&mut stream, 200, "application/json", out.to_json_string().as_bytes());
+            }
+            Err(e) => {
+                let err = json_obj([("error", JsonValue::String(e))]);
+                write_http(&mut stream, 400, "application/json", err.to_json_string().as_bytes());
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && path == "/api/native/optimize" {
+        let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
+        let raw_path = req_json.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+        match parse_gguf(Path::new(raw_path), false) {
+            Ok(g) => {
+                let prof = auto_optimize_hardware(&g);
+                let benches = prof
+                    .thread_bench_ms
+                    .iter()
+                    .map(|(t, l, ms)| {
+                        json_obj([
+                            ("threads", JsonValue::Number(*t as f64)),
+                            ("label", JsonValue::String((*l).into())),
+                            ("ms", JsonValue::Number(*ms)),
+                        ])
+                    })
+                    .collect();
+                let payload = json_obj([
+                    ("cpu_features", JsonValue::String(prof.cpu_features)),
+                    ("recommended_threads", JsonValue::Number(prof.recommended_threads as f64)),
+                    ("kernel", JsonValue::String(format!("{:?}", prof.recommended_kernel))),
+                    ("context_length", JsonValue::Number(prof.context_length as f64)),
+                    ("kv_cache", JsonValue::String(prof.kv_cache_type)),
+                    ("total_est_ram_mb", JsonValue::Number(prof.total_est_ram_mb)),
+                    ("benchmarks", JsonValue::Array(benches)),
+                ]);
+                write_http(&mut stream, 200, "application/json", payload.to_json_string().as_bytes());
+            }
+            Err(e) => {
+                let err = json_obj([("error", JsonValue::String(e))]);
+                write_http(&mut stream, 400, "application/json", err.to_json_string().as_bytes());
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && path == "/api/native/convert" {
+        let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
+        let raw_path = req_json.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let profile = if req_json.get("profile").and_then(|v| v.as_str()) == Some("portable") {
+            IyalProfile::Portable
+        } else {
+            IyalProfile::Optimized
+        };
+        let src_p = Path::new(raw_path);
+        let out_p = req_json
+            .get("output")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| src_p.with_extension("iyal"));
+        let data_dir = {
+            let eng = state.engine.lock().unwrap();
+            eng.data_dir.clone().unwrap_or_else(|| PathBuf::from(".edge_ai"))
+        };
+        match compile_gguf_to_iyal(src_p, &out_p, profile, None) {
+            Ok(rep) => {
+                if let Ok(rec) = inspect_path_record(&out_p) {
+                    let mut reg = ModelRegistry::load(&data_dir);
+                    reg.upsert(rec);
+                    let _ = reg.save();
+                }
+                write_http(&mut stream, 200, "application/json", rep.to_json_string().as_bytes());
+            }
+            Err(e) => {
+                let err = json_obj([("error", JsonValue::String(e))]);
+                write_http(&mut stream, 400, "application/json", err.to_json_string().as_bytes());
+            }
+        }
+        return;
+    }
+
     write_http(&mut stream, 404, "application/json", b"{\"error\":\"not_found\"}");
 }
 
@@ -816,6 +949,7 @@ fn backend_kind_str(b: BackendKind) -> &'static str {
     match b {
         BackendKind::Mock => "mock",
         BackendKind::Symbolic => "symbolic",
+        BackendKind::Native => "native",
         BackendKind::Ollama => "ollama",
         BackendKind::LlamaServer => "llama_server",
     }
@@ -825,6 +959,7 @@ fn parse_backend_kind(s: &str, default: BackendKind) -> BackendKind {
     match s {
         "mock" => BackendKind::Mock,
         "symbolic" | "tiny" => BackendKind::Symbolic,
+        "native" | "iyal" => BackendKind::Native,
         "ollama" => BackendKind::Ollama,
         "llama_server" | "llamacpp" => BackendKind::LlamaServer,
         _ => default,

@@ -235,6 +235,7 @@
       <h3>Hardware & Auto-Tier <span id="hw-tier" class="pill">-</span></h3>
       <div class="kv"><span>RAM Free</span><span id="hw-ram">-</span></div>
       <div class="kv"><span>CPU Cores</span><span id="hw-cpu">-</span></div>
+      <div class="kv"><span>CPU ISA</span><span id="hw-isa">-</span></div>
       <div class="kv"><span>TTFT / Speed</span><span id="last-speed">-</span></div>
     </div>
 
@@ -243,6 +244,7 @@
       <div class="row" style="margin-bottom:6px;">
         <select id="backend-select" aria-label="Backend">
           <option value="symbolic">Tiny Symbolic (&lt;2 MB, Instant 1ms)</option>
+          <option value="native">Native Rust (.iyal / GGUF)</option>
           <option value="ollama">Ollama (Local HTTP)</option>
           <option value="llama_server">llama-server (GGUF)</option>
           <option value="mock">Mock (Test Parity)</option>
@@ -278,6 +280,21 @@
         <span class="small">Online Search</span>
         <button id="online-btn" class="secondary" type="button" style="padding:5px 10px;">OFFLINE</button>
       </div>
+    </div>
+
+    <div class="card">
+      <h3>Native .iyal Engine <span id="native-count" class="pill">0 ready</span></h3>
+      <div class="row" style="margin-bottom:6px;">
+        <input id="native-path-in" type="text" placeholder="models/iyal-tuned-Q4_K_M.gguf" aria-label="Local model path" />
+        <button id="native-refresh-btn" class="secondary" type="button" style="padding:7px 9px;" title="Discover local, Ollama &amp; HF models">Scan</button>
+      </div>
+      <div class="row" style="margin-bottom:8px;">
+        <button id="native-import-btn" class="secondary" type="button" style="flex:1;padding:6px 8px;font-size:11.5px;">Import</button>
+        <button id="native-opt-btn" class="secondary" type="button" style="flex:1;padding:6px 8px;font-size:11.5px;">Optimize</button>
+        <button id="native-conv-btn" type="button" style="flex:1;padding:6px 8px;font-size:11.5px;">Compile .iyal</button>
+      </div>
+      <div id="native-op-status" class="small" style="margin-bottom:6px;line-height:1.35;">Pure-Rust GGUF/.iyal zero-crate runtime</div>
+      <div id="native-models-list" class="model-list" style="max-height:175px;"></div>
     </div>
 
     <div class="card">
@@ -444,6 +461,7 @@
       document.getElementById("hw-tier").textContent = s.recommendation.tier;
       document.getElementById("hw-ram").textContent = s.device.available_ram_gb + " / " + s.device.total_ram_gb + " GB";
       document.getElementById("hw-cpu").textContent = s.device.physical_cores + " phys / " + s.device.logical_cores + " log";
+      document.getElementById("hw-isa").textContent = s.device.cpu_features || "-";
       document.getElementById("rag-count").textContent = s.rag_chunks;
 
       if (s.backend.kind) backendSelect.value = s.backend.kind;
@@ -825,6 +843,124 @@
       } catch {}
     }
 
+    async function refreshNativeModels() {
+      try {
+        const res = await fetch("/api/native/models");
+        if (!res.ok) return;
+        const data = await res.json();
+        const box = document.getElementById("native-models-list");
+        const countPill = document.getElementById("native-count");
+        const reg = data.registry || [];
+        const disc = data.discovered || [];
+        countPill.textContent = `${reg.length} reg · ${disc.length} found`;
+        box.innerHTML = "";
+        const seen = new Set();
+        const normName = (p) => String(p || "").replace(/\\/g, "/").split("/").pop().toLowerCase();
+        const entries = [];
+        for (const r of reg) {
+          const p = r.source_path || r.path || "";
+          entries.push({ kind: "registry", name: r.id || r.name, path: p, arch: r.architecture, quant: r.quant_summary || r.quantization || "", fit: r.compatibility, mb: ((r.file_bytes || 0) / (1024*1024)).toFixed(1), format: r.format || "gguf" });
+          seen.add(normName(p));
+        }
+        for (const d of disc) {
+          if (!seen.has(normName(d.path))) {
+            entries.push({ kind: "discovered", name: d.display_name, path: d.path, arch: d.source, quant: d.gguf_valid ? "GGUF" : "blob", fit: d.gguf_valid ? "compatible" : "info", mb: Number(d.size_mb || 0).toFixed(1), format: d.note || d.source });
+          }
+        }
+        if (!entries.length) {
+          box.innerHTML = '<div class="small">No local GGUF/.iyal models found yet.</div>';
+          return;
+        }
+        for (const m of entries) {
+          const item = document.createElement("div");
+          item.className = "model-item";
+          const top = document.createElement("div");
+          top.className = "model-top";
+          const nm = document.createElement("span");
+          nm.className = "model-name";
+          nm.textContent = m.name;
+          nm.title = m.path;
+          const badge = document.createElement("span");
+          badge.className = "pill " + (m.fit === "optimal" || m.fit === "compatible" ? "ok" : (m.fit === "tight" ? "warn" : "bad"));
+          badge.textContent = `${m.arch} · ${m.mb} MB`;
+          top.appendChild(nm);
+          top.appendChild(badge);
+          const foot = document.createElement("div");
+          foot.className = "model-foot";
+          const info = document.createElement("span");
+          info.className = "small";
+          info.textContent = `${m.quant} (${m.format})`;
+          foot.appendChild(info);
+          const acts = document.createElement("div");
+          acts.className = "row";
+          const loadBtn = document.createElement("button");
+          loadBtn.type = "button";
+          loadBtn.className = "secondary";
+          loadBtn.style.cssText = "padding:3px 7px;font-size:11px;";
+          loadBtn.textContent = "Fill";
+          loadBtn.onclick = () => { document.getElementById("native-path-in").value = m.path; };
+          const useBtn = document.createElement("button");
+          useBtn.type = "button";
+          useBtn.className = "secondary";
+          useBtn.style.cssText = "padding:3px 7px;font-size:11px;";
+          useBtn.textContent = "Use";
+          useBtn.onclick = async () => {
+            document.getElementById("native-path-in").value = m.path;
+            await selectModel(m.path, "native");
+          };
+          acts.appendChild(loadBtn);
+          acts.appendChild(useBtn);
+          foot.appendChild(acts);
+          item.appendChild(top);
+          item.appendChild(foot);
+          box.appendChild(item);
+        }
+      } catch {}
+    }
+
+    async function runNativeOp(endpoint, payload, label) {
+      const st = document.getElementById("native-op-status");
+      st.textContent = `${label}...`;
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          st.textContent = `Error: ${data.error || res.status}`;
+          return;
+        }
+        if (endpoint === "/api/native/import") {
+          st.textContent = `Imported ${data.id || data.name} (${data.architecture}, ${data.quant_summary || data.format}, ${data.compatibility}, est RAM ${Number(data.est_ram_mb || 0).toFixed(0)} MB)`;
+        } else if (endpoint === "/api/native/optimize") {
+          const best = (data.benchmarks || []).map(b => `${b.label}:${Number(b.ms).toFixed(1)}ms`).join(" | ");
+          st.textContent = `Auto: ${data.recommended_threads}T · ${data.kernel} · ctx=${data.context_length} · RAM≈${Number(data.total_est_ram_mb).toFixed(0)}MB (${best})`;
+        } else if (endpoint === "/api/native/convert") {
+          st.textContent = `Compiled .iyal (${data.profile}, ${data.tensor_count} tensors, crc=${data.checksum_fnv64}) in ${Number(data.elapsed_ms).toFixed(0)}ms -> ${data.output}`;
+          document.getElementById("native-path-in").value = data.output;
+        }
+        await refreshNativeModels();
+      } catch (e) {
+        st.textContent = `Request failed: ${e}`;
+      }
+    }
+
+    document.getElementById("native-refresh-btn").onclick = () => refreshNativeModels();
+    document.getElementById("native-import-btn").onclick = () => {
+      const p = document.getElementById("native-path-in").value.trim() || "models/iyal-tuned-Q4_K_M.gguf";
+      runNativeOp("/api/native/import", { path: p }, "Importing GGUF/.iyal");
+    };
+    document.getElementById("native-opt-btn").onclick = () => {
+      const p = document.getElementById("native-path-in").value.trim() || "models/iyal-tuned-Q4_K_M.gguf";
+      runNativeOp("/api/native/optimize", { path: p }, "Benchmarking 1/2/4T + AVX2/FMA");
+    };
+    document.getElementById("native-conv-btn").onclick = () => {
+      const p = document.getElementById("native-path-in").value.trim() || "models/iyal-tuned-Q4_K_M.gguf";
+      runNativeOp("/api/native/convert", { path: p, profile: "optimized" }, "Compiling .iyal");
+    };
+
     document.getElementById("show-heavy-chk").onchange = () => renderModelList();
     document.getElementById("pull-custom-btn").onclick = () => {
       const tag = modelInput.value.trim();
@@ -937,6 +1073,7 @@
 
     refreshStatus();
     refreshModels();
+    refreshNativeModels();
   </script>
 </body>
 </html>

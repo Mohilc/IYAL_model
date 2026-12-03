@@ -1,16 +1,22 @@
 //! Full pure-Rust CLI (`iyal-rs`) and comprehensive test suite for IYAL.
 
+pub mod compiler;
 mod agent;
 mod esp32;
-mod hardware;
+pub mod hardware;
 mod http;
-mod json;
+pub mod inference;
+pub mod json;
 mod math;
 mod memory;
+pub mod model;
 mod prompts;
+pub mod quantization;
 mod rag;
 mod router;
 mod schema;
+pub mod tensor;
+pub mod tokenizer;
 mod trainer;
 
 use std::env;
@@ -78,11 +84,52 @@ fn resolve_auto_backend(recommended_tag: &str) -> (BackendKind, Option<String>) 
     (BackendKind::Mock, None)
 }
 
-fn main() {
+fn print_usage() {
+    println!(
+        "IYAL 2.0 — Pure-Rust Native AI Engine, Model Compiler & Edge Agent\n\n\
+         Usage:\n  \
+           iyal [--backend auto|native|symbolic|ollama|llama_server|mock] [--model <tag|path>] <command>\n\n\
+         Commands:\n  \
+           hardware                           Show OS, RAM, CPU cores, CPU SIMD ISA, and recommended tier\n  \
+           model list                         List imported models in registry\n  \
+           model discover [dirs...]           Scan models/, Ollama blobs, and Hugging Face snapshots\n  \
+           model import <path.gguf|.iyal>     Validate and register a local model without copying weights\n  \
+           model inspect <model>              Inspect GGUF/.iyal architecture, tensors, and RAM estimate\n  \
+           model optimize <model> [--auto]    Benchmark 1/2/4 threads & SIMD vs scalar kernels\n  \
+           model convert <model> [--output p] [--profile portable|optimized]  Compile GGUF -> .iyal\n  \
+           model verify <model>               Verify bounds, alignment, and FNV64 checksum\n  \
+           model benchmark <model>            Run cold load + native/kernel scaling benchmark\n  \
+           model info <model>                 Show full model metadata JSON\n  \
+           model remove <model>               Remove registry entry (keeps original file)\n  \
+           run \"<prompt>\" [--trace]           Execute single query\n  \
+           chat                               Interactive CLI chat\n  \
+           ui [--host 127.0.0.1] [--port 8765] [--open]  Start local Web UI\n  \
+           bench                              Run 50-prompt deterministic suite\n  \
+           gen-data | train-router | router-bench | ingest <path> | setup | prompt"
+    );
+}
+
+pub fn cli_main() {
     let args: Vec<String> = env::args().collect();
+    if args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
+        print_usage();
+        return;
+    }
+
+    let mut data_dir = PathBuf::from(".edge_ai");
+    // Allow `iyal [--data-dir <d>] model <subcommand> [args...]` to pass sub-flags like `--auto`, `--output`, `--profile` intact.
+    if let Some(mpos) = args.iter().position(|a| a == "model") {
+        for j in 1..mpos {
+            if args[j] == "--data-dir" && j + 1 < mpos {
+                data_dir = PathBuf::from(&args[j + 1]);
+            }
+        }
+        let code = model::handle_model_cli(&args[mpos + 1..], &data_dir);
+        std::process::exit(code);
+    }
+
     let mut backend_arg = String::from("auto");
     let mut model_override: Option<String> = None;
-    let mut data_dir = PathBuf::from(".edge_ai");
     let mut host = String::from("127.0.0.1");
     let mut port: u16 = 8765;
     let mut open_browser = false;
@@ -135,13 +182,21 @@ fn main() {
     let cmd = positional.first().map(String::as_str).unwrap_or("hardware");
     let weights = default_weights_path();
     let (backend, auto_model) = match backend_arg.as_str() {
+        "native" | "iyal" => (BackendKind::Native, None),
         "ollama" => (BackendKind::Ollama, None),
         "llama_server" | "llamacpp" => (BackendKind::LlamaServer, None),
         "symbolic" | "tiny" => (BackendKind::Symbolic, None),
         "mock" => (BackendKind::Mock, None),
         _ => {
-            // Only probe live HTTP daemons for commands that run inference
-            if matches!(cmd, "run" | "chat" | "ui") {
+            if let Some(ref m) = model_override {
+                let lower_m = m.to_lowercase();
+                if lower_m.ends_with(".iyal") || lower_m.ends_with(".gguf") || Path::new(m).is_file() {
+                    (BackendKind::Native, None)
+                } else {
+                    let rec = recommend_model(&detect_device());
+                    resolve_auto_backend(rec.ollama_tag)
+                }
+            } else if matches!(cmd, "run" | "chat" | "ui") {
                 let rec = recommend_model(&detect_device());
                 resolve_auto_backend(rec.ollama_tag)
             } else {
@@ -157,8 +212,10 @@ fn main() {
         "hardware" => {
             let prof = detect_device();
             let rec = recommend_model(&prof);
+            let isa = tensor::CpuFeatures::detect();
             println!("=== IYAL Rust Device Profile ===");
             println!("OS / Arch       : {} ({})", prof.os_name, prof.arch);
+            println!("CPU ISA Support : {}", isa.summary());
             println!("RAM (Avail/Tot) : {:.2} GB / {:.2} GB", prof.available_ram_gb, prof.total_ram_gb);
             println!("CPU Cores       : {} physical / {} logical", prof.physical_cores, prof.logical_cores);
             println!("=== Auto-Selected Tier ===");
@@ -316,7 +373,7 @@ fn main() {
             }
         }
         _ => {
-            println!("Usage: iyal-rs [--backend mock|ollama|llama_server] [hardware | setup | prompt | ingest <path> | run \"<q>\" --trace | chat | gen-data | train-router | router-bench | bench | ui --open]");
+            print_usage();
         }
     }
 }
@@ -529,5 +586,255 @@ mod tests {
         let _ = sym.rag.ingest_path(Path::new("../knowledge"));
         let okf = sym.run("Which GPIO pin controls the room1 cooling fan relay?");
         assert!(okf.final_answer.contains("GPIO 26"));
+    }
+
+    fn write_synthetic_tiny_gguf(path: &Path, dim: usize, n_heads: usize, n_kv: usize, ff: usize, vocab: &[&str], tensor_q8: bool) {
+        let head_dim = dim / n_heads;
+        let kv_dim = n_kv * head_dim;
+        let mut out = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let push_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+            push_str(buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            push_str(buf, v);
+        };
+        let push_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+            push_str(buf, k);
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+        let push_kv_f32 = |buf: &mut Vec<u8>, k: &str, v: f32| {
+            push_str(buf, k);
+            buf.extend_from_slice(&6u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+
+        // 13 metadata KVs
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes()); // v3
+        out.extend_from_slice(&12u64.to_le_bytes()); // tensor count (1 layer llama = 12 tensors)
+        out.extend_from_slice(&13u64.to_le_bytes()); // kv count
+
+        push_kv_str(&mut out, "general.architecture", "llama");
+        push_kv_str(&mut out, "general.name", "TinyStories-IYAL-Test");
+        push_kv_str(&mut out, "general.license", "MIT");
+        push_kv_u32(&mut out, "llama.block_count", 1);
+        push_kv_u32(&mut out, "llama.embedding_length", dim as u32);
+        push_kv_u32(&mut out, "llama.attention.head_count", n_heads as u32);
+        push_kv_u32(&mut out, "llama.attention.head_count_kv", n_kv as u32);
+        push_kv_u32(&mut out, "llama.feed_forward_length", ff as u32);
+        push_kv_u32(&mut out, "llama.context_length", 64);
+        push_kv_f32(&mut out, "llama.attention.layer_norm_rms_epsilon", 1e-5);
+        push_kv_u32(&mut out, "tokenizer.ggml.bos_token_id", 1);
+        push_kv_u32(&mut out, "tokenizer.ggml.eos_token_id", 2);
+
+        push_str(&mut out, "tokenizer.ggml.tokens");
+        out.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        out.extend_from_slice(&8u32.to_le_bytes()); // STRING
+        out.extend_from_slice(&(vocab.len() as u64).to_le_bytes());
+        for &tok in vocab {
+            push_str(&mut out, tok);
+        }
+
+        // Prepare deterministic tensor payloads
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        };
+        let make_weights = |rows: usize, cols: usize, scale: f32| -> (u32, Vec<u8>) {
+            let vals: Vec<f32> = (0..rows * cols)
+                .map(|idx| (((idx % 17) as f32) - 8.0) * scale)
+                .collect();
+            if tensor_q8 && cols % 32 == 0 {
+                (8u32, quantization::quantize_q8_0(&vals))
+            } else {
+                (0u32, f32_bytes(&vals))
+            }
+        };
+        let ones_f32 = |n: usize| f32_bytes(&vec![1.0f32; n]);
+
+        let (emb_t, emb_b) = make_weights(vocab.len(), dim, 0.05);
+        let (out_t, out_b) = make_weights(vocab.len(), dim, 0.04);
+        let (wq_t, wq_b) = make_weights(dim, dim, 0.03);
+        let (wk_t, wk_b) = make_weights(kv_dim, dim, 0.03);
+        let (wv_t, wv_b) = make_weights(kv_dim, dim, 0.03);
+        let (wo_t, wo_b) = make_weights(dim, dim, 0.03);
+        let (wg_t, wg_b) = make_weights(ff, dim, 0.03);
+        let (wu_t, wu_b) = make_weights(ff, dim, 0.03);
+        let (wd_t, wd_b) = make_weights(dim, ff, 0.03);
+
+        let specs: Vec<(&str, Vec<u64>, u32, Vec<u8>)> = vec![
+            ("token_embd.weight", vec![dim as u64, vocab.len() as u64], emb_t, emb_b),
+            ("output_norm.weight", vec![dim as u64], 0, ones_f32(dim)),
+            ("output.weight", vec![dim as u64, vocab.len() as u64], out_t, out_b),
+            ("blk.0.attn_norm.weight", vec![dim as u64], 0, ones_f32(dim)),
+            ("blk.0.attn_q.weight", vec![dim as u64, dim as u64], wq_t, wq_b),
+            ("blk.0.attn_k.weight", vec![dim as u64, kv_dim as u64], wk_t, wk_b),
+            ("blk.0.attn_v.weight", vec![dim as u64, kv_dim as u64], wv_t, wv_b),
+            ("blk.0.attn_output.weight", vec![dim as u64, dim as u64], wo_t, wo_b),
+            ("blk.0.ffn_norm.weight", vec![dim as u64], 0, ones_f32(dim)),
+            ("blk.0.ffn_gate.weight", vec![dim as u64, ff as u64], wg_t, wg_b),
+            ("blk.0.ffn_up.weight", vec![dim as u64, ff as u64], wu_t, wu_b),
+            ("blk.0.ffn_down.weight", vec![ff as u64, dim as u64], wd_t, wd_b),
+        ];
+
+        let mut rel_off = 0u64;
+        for (name, dims, tid, data) in &specs {
+            push_str(&mut out, name);
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&tid.to_le_bytes());
+            out.extend_from_slice(&rel_off.to_le_bytes());
+            let next_off = model::gguf::align_up(rel_off + data.len() as u64, 32).unwrap();
+            rel_off = next_off;
+        }
+        let aligned_hdr = model::gguf::align_up(out.len() as u64, 32).unwrap() as usize;
+        out.resize(aligned_hdr, 0);
+        for (_, _, _, data) in specs {
+            out.extend_from_slice(&data);
+            let aligned_len = model::gguf::align_up(out.len() as u64, 32).unwrap() as usize;
+            out.resize(aligned_len, 0);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn test_gguf_parser_and_malformed_rejection() {
+        let tmp = std::env::temp_dir().join("iyal_gguf_bad");
+        let _ = std::fs::create_dir_all(&tmp);
+        let bad = tmp.join("bad.gguf");
+        std::fs::write(&bad, b"NOPE\x03\x00\x00\x00").unwrap();
+        assert!(model::gguf::parse_gguf(&bad, false).is_err());
+
+        // Real project GGUF if present on disk
+        let real_gguf = Path::new("../models/iyal-tuned-Q4_K_M.gguf");
+        if real_gguf.is_file() {
+            let g = model::gguf::parse_gguf(real_gguf, false).unwrap();
+            assert_eq!(g.version, 3);
+            assert!(!g.tensors.is_empty());
+            assert!(g.architecture.starts_with("qwen"));
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_quantization_and_simd_numerical_parity() {
+        // IEEE-754 f16 parity
+        for &v in &[0.0f32, 1.0, -2.5, 0.0001, 42.25] {
+            let dec = quantization::f16_to_f32(quantization::f32_to_f16(v));
+            assert!((v - dec).abs() < 0.05);
+        }
+
+        // Q8_0 and Q4_0 roundtrip + dot parity
+        let weights: Vec<f32> = (0..64).map(|i| ((i as f32) - 31.5) * 0.05).collect();
+        let x: Vec<f32> = (0..64).map(|i| ((i % 9) as f32 - 4.0) * 0.25).collect();
+        let ref_dot = tensor::dot_f32_scalar(&weights, &x);
+
+        let q8 = quantization::quantize_q8_0(&weights);
+        let mut dq8 = vec![0.0f32; 64];
+        quantization::dequantize_q8_0(&q8, &mut dq8).unwrap();
+        let (rmse8, _) = quantization::measure_quant_error(&weights, &dq8);
+        assert!(rmse8 < 0.02);
+        let q8_dot = quantization::vec_dot_q8_0_f32(&q8, &x);
+        assert!((ref_dot - q8_dot).abs() < 0.1);
+
+        let q4 = quantization::quantize_q4_0(&weights);
+        let q4_dot = quantization::vec_dot_q4_0_f32(&q4, &x);
+        assert!((ref_dot - q4_dot).abs() < 1.5);
+
+        // AVX2+FMA vs Scalar numerical parity
+        let avx_dot = tensor::dot_f32_dispatch(&weights, &x, tensor::KernelMode::Avx2Fma);
+        assert!((ref_dot - avx_dot).abs() < 1e-4);
+
+        // 2D Tensor zeros, transpose, and matmul check
+        let z = tensor::Tensor::zeros(vec![2, 2]);
+        assert_eq!(z.data, vec![0.0; 4]);
+        let a = tensor::Tensor::from_vec(vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap();
+        let b = tensor::Tensor::from_vec(vec![3, 2], vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0]).unwrap();
+        let c = a.matmul(&b).unwrap();
+        assert_eq!(c.shape, vec![2, 2]);
+        assert!((c.data[0] - 58.0).abs() < 1e-4 && (c.data[3] - 154.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_native_bpe_tokenizer_and_malayalam_utf8_stream() {
+        let vocab = vec![
+            "<unk>".into(),
+            "<|im_start|>".into(),
+            "<|im_end|>".into(),
+            "H".into(),
+            "i".into(),
+            "Hi".into(),
+            "!".into(),
+        ];
+        let merges = vec![("H".into(), "i".into())];
+        let tok = tokenizer::BpeTokenizer::from_vocab_and_merges(vocab, merges, Some(1), 2);
+        let ids = tok.encode("<|im_start|>Hi!<|im_end|>", false);
+        assert_eq!(ids, vec![1, 5, 6, 2]);
+        assert_eq!(tok.decode(&ids, true), "Hi!");
+
+        // Malayalam multibyte UTF-8 split across individual byte chunks
+        let mal = "മലയാളം IYAL 🚀";
+        let mut dec = tokenizer::Utf8StreamDecoder::new();
+        let mut rebuilt = String::new();
+        for &b in mal.as_bytes() {
+            rebuilt.push_str(&dec.push_bytes(&[b]));
+        }
+        rebuilt.push_str(&dec.flush());
+        assert_eq!(rebuilt, mal);
+    }
+
+    #[test]
+    fn test_native_transformer_and_iyal_compiler_end_to_end() {
+        let tmp = std::env::temp_dir().join("iyal_native_e2e");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let vocab = ["<unk>", "<s>", "</s>", "hello", "world", "edge", "ai", "!"];
+        let gguf_path = tmp.join("tinystories_q8.gguf");
+        write_synthetic_tiny_gguf(&gguf_path, 32, 4, 2, 64, &vocab, true);
+
+        // 1. GGUF load + native generation
+        let (mut model_g, tok_g) = inference::NativeTransformer::load_from_path(&gguf_path, 2, Some(32)).unwrap();
+        let samp = inference::SamplingConfig { temperature: 0.0, max_tokens: 4, ..Default::default() };
+        let (out_g, cnt_g) = model_g.generate(&tok_g, "hello", &samp, None, |_| {}).unwrap();
+        assert_eq!(cnt_g, 4);
+        assert!(!out_g.is_empty());
+
+        // 2. Compile GGUF -> .iyal (Optimized profile) and verify integrity
+        let iyal_path = tmp.join("tinystories_q8.iyal");
+        let rep = compiler::compile_gguf_to_iyal(&gguf_path, &iyal_path, compiler::IyalProfile::Optimized, None).unwrap();
+        assert_eq!(rep.get("status").and_then(|v| v.as_str()), Some("ok"));
+        let ver = compiler::verify_iyal(&iyal_path).unwrap();
+        assert_eq!(ver.get("status").and_then(|v| v.as_str()), Some("verified"));
+
+        // 3. Load .iyal natively and verify EXACT parity with GGUF generation
+        let (mut model_i, tok_i) = inference::NativeTransformer::load_from_path(&iyal_path, 2, Some(32)).unwrap();
+        let (out_i, cnt_i) = model_i.generate(&tok_i, "hello", &samp, None, |_| {}).unwrap();
+        assert_eq!(cnt_i, cnt_g);
+        assert_eq!(out_i, out_g);
+
+        // 4. Native AgentEngine must run natively without falling back to Ollama
+        let mut eng = AgentEngine::new(BackendKind::Native, Path::new("../models/iyal_router_model.json"), Some(&tmp));
+        eng.model_name = iyal_path.to_string_lossy().into_owned();
+        let res = eng.run("hello");
+        assert_eq!(eng.backend_name(), "rust-native");
+        assert!(!res.final_answer.is_empty());
+
+        // 5. Corrupt byte in .iyal must fail checksum verification
+        let mut raw = std::fs::read(&iyal_path).unwrap();
+        raw[100] ^= 0xFF;
+        std::fs::write(&iyal_path, raw).unwrap();
+        assert!(compiler::verify_iyal(&iyal_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
