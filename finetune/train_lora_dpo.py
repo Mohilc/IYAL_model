@@ -1,15 +1,13 @@
 """LoRA SFT + DPO alignment pipeline with validation, hardware guards, and GGUF/Ollama export.
 
-Recommended base models:
-  - Qwen/Qwen3.5-0.8B        (tiny / 8 GB laptop tier)
-  - openbmb/MiniCPM5-1B      (mobile / Pi / 4 GB tier)
-  - LiquidAI/LFM2.5-2.6B     (8 GB laptop tier)
-  - Qwen/Qwen3.5-4B          (16 GB workstation tier)
+Recommended base models & ultra-light quant targets:
+  - HuggingFaceTB/SmolLM2-135M-Instruct  (~55 MB Q2_K / ~85 MB Q4_K_M, native Llama in Rust!)
+  - Qwen/Qwen3-0.6B                      (~250 MB Q2_K / ~390 MB Q4_K_M, native Qwen3 in Rust!)
+  - Qwen/Qwen3.5-0.8B                    (~320 MB Q2_K / ~534 MB Q4_K_M, tiny / 8 GB laptop tier)
+  - openbmb/MiniCPM5-1B                  (mobile / Pi / 4 GB tier)
 
 Run on a GPU host (e.g., Google Colab T4 16 GB or local CUDA GPU):
-  uv sync --extra finetune
-  python finetune/generate_dataset.py
-  python finetune/train_lora_dpo.py --model Qwen/Qwen3.5-0.8B --stage both
+  python finetune/train_lora_dpo.py --model Qwen/Qwen3.5-0.8B --quant Q2_K --stage both
 """
 
 from __future__ import annotations
@@ -140,6 +138,7 @@ def train(
     stage: str,
     *,
     use_4bit: bool = True,
+    quant: str = "Q4_K_M",
     llama_cpp_dir: Path | None = None,
 ) -> None:
     import torch
@@ -296,7 +295,7 @@ def train(
         tokenizer.save_pretrained(str(merged_dir))
         print(f"Saved merged HF model to {merged_dir}")
 
-    gguf_q4 = Path("models/iyal-tuned-Q4_K_M.gguf")
+    gguf_q4 = Path(f"models/iyal-tuned-{quant}.gguf")
     if llama_cpp_dir and (llama_cpp_dir / "convert_hf_to_gguf.py").is_file():
         gguf_f16 = out_dir / "iyal-f16.gguf"
         gguf_q4.parent.mkdir(parents=True, exist_ok=True)
@@ -305,7 +304,7 @@ def train(
             check=True,
         )
         quant_bin = shutil.which("llama-quantize") or str(llama_cpp_dir / "build/bin/llama-quantize")
-        subprocess.run([quant_bin, str(gguf_f16), str(gguf_q4), "Q4_K_M"], check=True)
+        subprocess.run([quant_bin, str(gguf_f16), str(gguf_q4), quant], check=True)
         print(f"Quantized GGUF written to {gguf_q4}")
 
     modelfile = write_ollama_modelfile(gguf_q4)
@@ -319,6 +318,7 @@ if __name__ == "__main__":
     parser.add_argument("--out-dir", type=Path, default=Path("finetune/checkpoints"))
     parser.add_argument("--stage", choices=["sft", "dpo", "both"], default="both")
     parser.add_argument("--no-4bit", action="store_true")
+    parser.add_argument("--quant", default="Q4_K_M", help="GGUF quant type: Q2_K / Q3_K_S / IQ4_XS / Q4_K_M")
     parser.add_argument("--force-cpu", action="store_true")
     parser.add_argument("--llama-cpp-dir", type=Path, default=None)
     args = parser.parse_args()
@@ -331,5 +331,6 @@ if __name__ == "__main__":
         args.out_dir,
         args.stage,
         use_4bit=not args.no_4bit,
+        quant=args.quant,
         llama_cpp_dir=args.llama_cpp_dir,
     )

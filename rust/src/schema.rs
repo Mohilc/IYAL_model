@@ -151,6 +151,16 @@ pub fn parse_agent_turn(raw: &str) -> ParsedTurn {
 
     if let Some(fin) = data.get("final") {
         let s = fin.as_str().map(str::to_string).unwrap_or_else(|| fin.to_json_string());
+        if s.trim().is_empty() {
+            return ParsedTurn {
+                kind: "final".into(),
+                tool: None,
+                args: None,
+                final_text: None,
+                thought,
+                repaired: true,
+            };
+        }
         return ParsedTurn {
             kind: "final".into(),
             tool: None,

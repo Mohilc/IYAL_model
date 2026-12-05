@@ -38,9 +38,41 @@ pub struct SparseSoftmaxModel {
     pub idf: HashMap<String, f64>,
     pub weights: HashMap<String, Vec<f64>>,
     pub bias: Vec<f64>,
+    pub hashed: HashMap<u64, (f32, Vec<f32>)>,
+}
+
+pub fn fnv1a_64_parts(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &p in parts {
+        for &b in p {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+pub fn build_hashed_table(idf: &HashMap<String, f64>, weights: &HashMap<String, Vec<f64>>) -> HashMap<u64, (f32, Vec<f32>)> {
+    let mut hashed = HashMap::with_capacity(weights.len());
+    for (feat, w) in weights {
+        let idf_v = idf.get(feat).copied().unwrap_or(1.0) as f32;
+        let wf32: Vec<f32> = w.iter().map(|&x| x as f32).collect();
+        hashed.insert(fnv1a_64_parts(&[feat.as_bytes()]), (idf_v, wf32));
+    }
+    hashed
 }
 
 impl SparseSoftmaxModel {
+    pub fn from_maps(
+        classes: Vec<String>,
+        idf: HashMap<String, f64>,
+        weights: HashMap<String, Vec<f64>>,
+        bias: Vec<f64>,
+    ) -> Self {
+        let hashed = build_hashed_table(&idf, &weights);
+        Self { classes, idf, weights, bias, hashed }
+    }
+
     pub fn from_json(v: &JsonValue) -> Result<Self, String> {
         let classes: Vec<String> = v
             .get("classes")
@@ -75,34 +107,34 @@ impl SparseSoftmaxModel {
             }
         }
 
-        Ok(Self { classes, idf, weights, bias })
+        Ok(Self::from_maps(classes, idf, weights, bias))
     }
 
     pub fn predict(&self, text: &str) -> (String, f64) {
-        let feats = extract_ngrams(text);
-        let mut counts: HashMap<String, usize> = HashMap::with_capacity(feats.len());
-        for f in feats {
-            *counts.entry(f).or_insert(0) += 1;
+        let hashes = extract_ngram_hashes(text);
+        let mut counts: HashMap<u64, usize> = HashMap::with_capacity(hashes.len());
+        for h in hashes {
+            *counts.entry(h).or_insert(0) += 1;
         }
 
-        let mut vec: Vec<(&str, f64)> = Vec::new();
+        let mut vec: Vec<(u64, f64)> = Vec::new();
         let mut sq_norm = 0.0;
-        for (feat, cnt) in &counts {
-            if let Some(&idf_val) = self.idf.get(feat) {
-                let v = (1.0 + (*cnt as f64).ln()) * idf_val;
+        for (h, cnt) in &counts {
+            if let Some(&(idf_val, _)) = self.hashed.get(h) {
+                let v = (1.0 + (*cnt as f64).ln()) * (idf_val as f64);
                 sq_norm += v * v;
-                vec.push((feat.as_str(), v));
+                vec.push((*h, v));
             }
         }
         let norm = sq_norm.sqrt();
         let mut scores = self.bias.clone();
         if norm > 0.0 {
-            for (feat, val) in vec {
+            for (h, val) in vec {
                 let scaled = val / norm;
-                if let Some(w) = self.weights.get(feat) {
+                if let Some((_, w)) = self.hashed.get(&h) {
                     for (i, &wi) in w.iter().enumerate() {
                         if i < scores.len() {
-                            scores[i] += wi * scaled;
+                            scores[i] += (wi as f64) * scaled;
                         }
                     }
                 }
@@ -124,6 +156,43 @@ impl SparseSoftmaxModel {
         let label = self.classes.get(best_idx).cloned().unwrap_or_else(|| "TOOL".into());
         (label, best_p)
     }
+}
+
+pub fn extract_ngram_hashes(text: &str) -> Vec<u64> {
+    let norm: String = text.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    for ch in norm.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+
+    let mut hashes = Vec::with_capacity(words.len() * 2 + norm.len() * 2);
+    for w in &words {
+        hashes.push(fnv1a_64_parts(&[b"w:", w.as_bytes()]));
+    }
+    for win in words.windows(2) {
+        hashes.push(fnv1a_64_parts(&[b"wb:", win[0].as_bytes(), b"_", win[1].as_bytes()]));
+    }
+    let padded: Vec<char> = format!("^{norm}$").chars().collect();
+    let mut tmp = String::with_capacity(16);
+    for n in [3usize, 4usize] {
+        let prefix = if n == 3 { b"c3:" } else { b"c4:" };
+        for win in padded.windows(n) {
+            tmp.clear();
+            for &ch in win {
+                tmp.push(ch);
+            }
+            hashes.push(fnv1a_64_parts(&[prefix, tmp.as_bytes()]));
+        }
+    }
+    hashes
 }
 
 pub fn extract_ngrams(text: &str) -> Vec<String> {
@@ -165,11 +234,66 @@ fn read_u32(bytes: &[u8], pos: &mut usize) -> Option<u32> {
     Some(v)
 }
 
+fn read_u64(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    if *pos + 8 > bytes.len() { return None; }
+    let v = u64::from_le_bytes(bytes[*pos..*pos + 8].try_into().ok()?);
+    *pos += 8;
+    Some(v)
+}
+
+fn read_f32(bytes: &[u8], pos: &mut usize) -> Option<f32> {
+    if *pos + 4 > bytes.len() { return None; }
+    let v = f32::from_le_bytes(bytes[*pos..*pos + 4].try_into().ok()?);
+    *pos += 4;
+    Some(v)
+}
+
 fn read_f64(bytes: &[u8], pos: &mut usize) -> Option<f64> {
     if *pos + 8 > bytes.len() { return None; }
     let v = f64::from_le_bytes(bytes[*pos..*pos + 8].try_into().ok()?);
     *pos += 8;
     Some(v)
+}
+
+fn read_model_bin_v2(bytes: &[u8], pos: &mut usize) -> Option<SparseSoftmaxModel> {
+    if *pos >= bytes.len() { return None; }
+    let n_cls = bytes[*pos] as usize;
+    *pos += 1;
+    let mut classes = Vec::with_capacity(n_cls);
+    for _ in 0..n_cls {
+        if *pos >= bytes.len() { return None; }
+        let len = bytes[*pos] as usize;
+        *pos += 1;
+        if *pos + len > bytes.len() { return None; }
+        classes.push(std::str::from_utf8(&bytes[*pos..*pos + len]).ok()?.to_string());
+        *pos += len;
+    }
+    let mut bias = Vec::with_capacity(n_cls);
+    for _ in 0..n_cls {
+        bias.push(read_f32(bytes, pos)? as f64);
+    }
+    let n_w = read_u32(bytes, pos)? as usize;
+    let mut hashed = HashMap::with_capacity(n_w);
+    for _ in 0..n_w {
+        let hash = read_u64(bytes, pos)?;
+        let idf_v = read_f32(bytes, pos)?;
+        let scale = read_f32(bytes, pos)?;
+        if *pos + n_cls > bytes.len() { return None; }
+        let mut w_vec = Vec::with_capacity(n_cls);
+        for c in 0..n_cls {
+            let q = bytes[*pos + c] as i8;
+            w_vec.push((q as f32) * scale);
+        }
+        *pos += n_cls;
+        hashed.insert(hash, (idf_v, w_vec));
+    }
+    Some(SparseSoftmaxModel {
+        classes,
+        idf: HashMap::new(),
+        weights: HashMap::new(),
+        bias,
+        hashed,
+    })
 }
 
 fn read_model_bin(bytes: &[u8], pos: &mut usize) -> Option<SparseSoftmaxModel> {
@@ -201,18 +325,24 @@ fn read_model_bin(bytes: &[u8], pos: &mut usize) -> Option<SparseSoftmaxModel> {
         idf.insert(feat.clone(), idf_v);
         weights.insert(feat, w_vec);
     }
-    Some(SparseSoftmaxModel { classes, idf, weights, bias })
+    Some(SparseSoftmaxModel::from_maps(classes, idf, weights, bias))
 }
 
 pub fn load_binary_bundle(path: &Path) -> Option<(SparseSoftmaxModel, SparseSoftmaxModel)> {
     let bytes = std::fs::read(path).ok()?;
-    if !bytes.starts_with(b"IYALR1") {
-        return None;
+    if bytes.starts_with(b"IYALR2") {
+        let mut pos = 6usize;
+        let rm = read_model_bin_v2(&bytes, &mut pos)?;
+        let tm = read_model_bin_v2(&bytes, &mut pos)?;
+        return Some((rm, tm));
     }
-    let mut pos = 6usize;
-    let rm = read_model_bin(&bytes, &mut pos)?;
-    let tm = read_model_bin(&bytes, &mut pos)?;
-    Some((rm, tm))
+    if bytes.starts_with(b"IYALR1") {
+        let mut pos = 6usize;
+        let rm = read_model_bin(&bytes, &mut pos)?;
+        let tm = read_model_bin(&bytes, &mut pos)?;
+        return Some((rm, tm));
+    }
+    None
 }
 
 #[allow(dead_code)]

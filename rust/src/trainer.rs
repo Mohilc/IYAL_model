@@ -7,7 +7,7 @@ use std::time::Instant;
 use crate::json::{json_obj, parse_json, JsonValue};
 use crate::math::{current_unix_secs, format_unix_datetime};
 use crate::prompts::SINGLE_CONTEXT_MASTER_PROMPT;
-use crate::router::{extract_ngrams, HybridRouter, SparseSoftmaxModel};
+use crate::router::{extract_ngrams, fnv1a_64_parts, HybridRouter, SparseSoftmaxModel};
 use crate::schema::parse_agent_turn;
 
 pub const ROUTE_CLASSES: [&str; 3] = ["DIRECT", "TOOL", "COMPLEX"];
@@ -527,12 +527,12 @@ fn fit_softmax(
         }
 
         if let (Some(vx), Some(vy)) = (val_texts, val_labels) {
-            let tmp_m = SparseSoftmaxModel {
-                classes: classes.iter().map(|s| s.to_string()).collect(),
-                idf: idf.clone(),
-                weights: weights.clone(),
-                bias: bias.clone(),
-            };
+            let tmp_m = SparseSoftmaxModel::from_maps(
+                classes.iter().map(|s| s.to_string()).collect(),
+                idf.clone(),
+                weights.clone(),
+                bias.clone(),
+            );
             let preds: Vec<String> = vx.iter().map(|t| tmp_m.predict(t).0).collect();
             let f1 = compute_macro_f1(vy, &preds, classes);
             if f1 >= best_val_f1 {
@@ -547,16 +547,43 @@ fn fit_softmax(
         bias = bb;
     }
 
-    // Prune tiny weights
+    // Select smallest top-K high-signal features that preserve validation macro-F1 to keep binary weights ultra-light
+    let cls_vec: Vec<String> = classes.iter().map(|s| s.to_string()).collect();
     weights.retain(|_, w| w.iter().map(|x| x.abs()).fold(0.0, f64::max) > 1e-4);
+    if let (Some(vx), Some(vy)) = (val_texts, val_labels) {
+        let mut ranked: Vec<(f64, String, Vec<f64>)> = weights
+            .iter()
+            .map(|(k, w)| (w.iter().map(|x| x.abs()).fold(0.0, f64::max), k.clone(), w.clone()))
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut chosen_w = None;
+        for tol in [1e-9_f64, 0.02_f64] {
+            for &k in &[128usize, 192, 256, 384, 512, 768, 1024, 1536] {
+                if k >= ranked.len() {
+                    break;
+                }
+                let cand_w: HashMap<String, Vec<f64>> = ranked[..k].iter().map(|(_, name, w)| (name.clone(), w.clone())).collect();
+                let cand_idf: HashMap<String, f64> = cand_w.keys().filter_map(|nm| idf.get(nm).map(|&v| (nm.clone(), v))).collect();
+                let cand_m = SparseSoftmaxModel::from_maps(cls_vec.clone(), cand_idf, cand_w.clone(), bias.clone());
+                let preds: Vec<String> = vx.iter().map(|t| cand_m.predict(t).0).collect();
+                if compute_macro_f1(vy, &preds, classes) + tol >= best_val_f1 {
+                    chosen_w = Some(cand_w);
+                    break;
+                }
+            }
+            if chosen_w.is_some() {
+                break;
+            }
+        }
+        if let Some(cw) = chosen_w {
+            weights = cw;
+        } else if ranked.len() > 1536 {
+            weights = ranked[..1536].iter().map(|(_, name, w)| (name.clone(), w.clone())).collect();
+        }
+    }
     let pruned_idf: HashMap<String, f64> = weights.keys().filter_map(|k| idf.get(k).map(|&v| (k.clone(), v))).collect();
 
-    SparseSoftmaxModel {
-        classes: classes.iter().map(|s| s.to_string()).collect(),
-        idf: pruned_idf,
-        weights,
-        bias,
-    }
+    SparseSoftmaxModel::from_maps(cls_vec, pruned_idf, weights, bias)
 }
 
 fn load_router_split(path: &Path) -> Result<(Vec<String>, Vec<String>, Vec<String>), String> {
@@ -596,34 +623,43 @@ fn model_to_json(m: &SparseSoftmaxModel) -> JsonValue {
 
 pub fn save_binary_bundle(route_m: &SparseSoftmaxModel, tool_m: &SparseSoftmaxModel, out_path: &Path) -> Result<(), String> {
     let mut buf = Vec::new();
-    buf.extend_from_slice(b"IYALR1");
-    write_model_bin(&mut buf, route_m);
-    write_model_bin(&mut buf, tool_m);
+    buf.extend_from_slice(b"IYALR2");
+    write_model_bin_v2(&mut buf, route_m);
+    write_model_bin_v2(&mut buf, tool_m);
     if let Some(p) = out_path.parent() {
         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
     std::fs::write(out_path, buf).map_err(|e| e.to_string())
 }
 
-fn write_model_bin(buf: &mut Vec<u8>, m: &SparseSoftmaxModel) {
-    buf.extend_from_slice(&(m.classes.len() as u32).to_le_bytes());
+fn write_model_bin_v2(buf: &mut Vec<u8>, m: &SparseSoftmaxModel) {
+    buf.push(m.classes.len() as u8);
     for c in &m.classes {
         let cb = c.as_bytes();
-        buf.extend_from_slice(&(cb.len() as u32).to_le_bytes());
-        buf.extend_from_slice(cb);
+        buf.push(cb.len().min(255) as u8);
+        buf.extend_from_slice(&cb[..cb.len().min(255)]);
     }
     for &b in &m.bias {
-        buf.extend_from_slice(&b.to_le_bytes());
+        buf.extend_from_slice(&(b as f32).to_le_bytes());
     }
-    buf.extend_from_slice(&(m.weights.len() as u32).to_le_bytes());
-    for (feat, w) in &m.weights {
-        let fb = feat.as_bytes();
-        buf.extend_from_slice(&(fb.len() as u32).to_le_bytes());
-        buf.extend_from_slice(fb);
-        let idf_v = m.idf.get(feat).copied().unwrap_or(1.0);
+    let mut sorted_feats: Vec<(&String, &Vec<f64>)> = m.weights.iter().collect();
+    sorted_feats.sort_by(|a, b| a.0.cmp(b.0));
+    buf.extend_from_slice(&(sorted_feats.len() as u32).to_le_bytes());
+    for (feat, w) in sorted_feats {
+        let hash = fnv1a_64_parts(&[feat.as_bytes()]);
+        buf.extend_from_slice(&hash.to_le_bytes());
+        let idf_v = m.idf.get(feat).copied().unwrap_or(1.0) as f32;
         buf.extend_from_slice(&idf_v.to_le_bytes());
+        let max_abs = w.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
+        let scale = if max_abs > 0.0 { (max_abs / 127.0) as f32 } else { 1.0f32 };
+        buf.extend_from_slice(&scale.to_le_bytes());
         for &wi in w {
-            buf.extend_from_slice(&wi.to_le_bytes());
+            let q = if scale > 0.0 {
+                (wi as f32 / scale).round().clamp(-127.0, 127.0) as i8
+            } else {
+                0i8
+            };
+            buf.push(q as u8);
         }
     }
 }

@@ -219,8 +219,13 @@ impl AgentEngine {
             self.memory.get_summary(session_id),
             &nodes,
         );
+        let mut jev_summary_fallback: Option<String> = None;
         if let Some(jev) = jev_hit {
             if jev.sufficient && !jev.hits.is_empty() {
+                if let Some(first) = jev.hits.first() {
+                    let short: String = first.snippet.chars().take(240).collect();
+                    jev_summary_fallback = Some(format!("[OKF+Jev: {}] {}", first.title, short));
+                }
                 sys_prompt.push_str(&format!(
                     "\n\n[OKF+Jev Verified Context | type={} | conf={:.2}]",
                     jev.doc_type, jev.confidence
@@ -268,7 +273,26 @@ impl AgentEngine {
             let parsed = parse_agent_turn(&raw_out);
 
             if parsed.kind == "final" || parsed.tool.is_none() {
-                let ans = parsed.final_text.unwrap_or_default();
+                let mut ans = parsed.final_text.unwrap_or_default();
+                if ans.trim().is_empty() {
+                    if let Some(ref okf) = jev_summary_fallback {
+                        ans = okf.clone();
+                        if let Some(cb) = on_token.as_deref_mut() {
+                            cb(&ans);
+                        }
+                    } else if self.backend == BackendKind::Ollama {
+                        if let Some(plain) = self.recover_ollama_plain(&messages) {
+                            ans = plain;
+                            if let Some(cb) = on_token.as_deref_mut() {
+                                cb(&ans);
+                            }
+                        } else {
+                            ans = "Model returned an empty JSON payload; please try again or use a clearer prompt.".into();
+                        }
+                    } else {
+                        ans = "Model returned an empty reply.".into();
+                    }
+                }
                 steps.push(AgentStep {
                     step: step_idx,
                     tool: None,
@@ -347,6 +371,7 @@ impl AgentEngine {
     {
         match self.backend {
             BackendKind::Ollama => {
+                let effective_ctx = if think_on { self.recommendation.n_ctx } else { self.recommendation.n_ctx.min(1024) };
                 let body = json_obj([
                     ("model", JsonValue::String(self.model_name.clone())),
                     ("messages", JsonValue::Array(messages.to_vec())),
@@ -358,9 +383,10 @@ impl AgentEngine {
                         "options",
                         json_obj([
                             ("temperature", JsonValue::Number(0.0)),
-                            ("num_ctx", JsonValue::Number(self.recommendation.n_ctx as f64)),
+                            ("num_ctx", JsonValue::Number(effective_ctx as f64)),
                             ("num_thread", JsonValue::Number(self.recommendation.n_threads as f64)),
                             ("num_predict", JsonValue::Number(160.0)),
+                            ("repeat_penalty", JsonValue::Number(1.1)),
                         ]),
                     ),
                 ])
@@ -507,6 +533,44 @@ impl AgentEngine {
                 }
             }
         }
+    }
+
+    fn recover_ollama_plain(&self, messages: &[JsonValue]) -> Option<String> {
+        let body = json_obj([
+            ("model", JsonValue::String(self.model_name.clone())),
+            ("messages", JsonValue::Array(messages.to_vec())),
+            ("think", JsonValue::Bool(false)),
+            ("keep_alive", JsonValue::String("15m".into())),
+            ("stream", JsonValue::Bool(true)),
+            (
+                "options",
+                json_obj([
+                    ("temperature", JsonValue::Number(0.0)),
+                    ("num_ctx", JsonValue::Number(self.recommendation.n_ctx.min(1024) as f64)),
+                    ("num_predict", JsonValue::Number(128.0)),
+                ]),
+            ),
+        ])
+        .to_json_string();
+        let url = format!("{}/api/chat", self.endpoint_url.trim_end_matches('/'));
+        let mut acc = String::new();
+        if let Ok(200) = http_post_stream(&url, &body, 60, |line| {
+            if let Ok(v) = parse_json(line) {
+                if let Some(tok) = v.get("message").and_then(|m| m.get("content")).and_then(|c| c.as_str()) {
+                    acc.push_str(tok);
+                }
+            }
+        }) {
+            let parsed = parse_agent_turn(&acc);
+            if let Some(ft) = parsed.final_text.filter(|s| !s.trim().is_empty()) {
+                return Some(ft);
+            }
+            let cleaned = acc.trim();
+            if !cleaned.is_empty() && cleaned != "{}" && cleaned != "{\"final\":\"\"}" {
+                return Some(cleaned.to_string());
+            }
+        }
+        None
     }
 
     fn run_tool_step(
@@ -776,10 +840,11 @@ impl AgentEngine {
             return Some((steps, tools, msg));
         }
 
-        // State F: Datetime, explicit note search, offline web gate
-        let wants_datetime = (lower.contains("local time")
+        // State F & F2: Datetime lookup (+ optional 2-step memory save), explicit note search, offline web gate
+        let wants_datetime_kw = lower.contains("local time")
             || lower.contains("what time")
             || lower.contains("current time")
+            || lower.contains("utc time")
             || lower.contains("today's date")
             || lower.contains("todays date")
             || lower.contains("current date")
@@ -788,10 +853,8 @@ impl AgentEngine {
             || lower.contains("date today")
             || lower.contains("what year is it")
             || lower.contains("what month is it")
-            || lower.contains("date and time"))
-            && !lower.contains("save")
-            && !lower.contains("remember");
-        if wants_datetime {
+            || lower.contains("date and time");
+        if wants_datetime_kw {
             let tz = if lower.contains("utc") {
                 "UTC"
             } else if lower.contains("kolkata") || lower.contains("india") || lower.contains("ist") {
@@ -808,6 +871,25 @@ impl AgentEngine {
             let r1 = self.run_tool_step(1, "datetime_now", json_obj([("timezone", JsonValue::String(tz.into()))]), confirm, on_step, &mut steps);
             tools += 1;
             let rd = r1.get("readable").and_then(|v| v.as_str()).unwrap_or("unknown");
+            if lower.contains("save") || lower.contains("remember") {
+                let key = extract_save_key(&lower).unwrap_or_else(|| "last_time_check".into());
+                let _r2 = self.run_tool_step(
+                    2,
+                    "memory_store",
+                    json_obj([
+                        ("action", JsonValue::String("save".into())),
+                        ("key", JsonValue::String(key.clone())),
+                        ("value", JsonValue::String(rd.into())),
+                    ]),
+                    confirm,
+                    on_step,
+                    &mut steps,
+                );
+                tools += 1;
+                let msg = format!("Current date & time is {rd}; saved {key} in memory.");
+                steps.push(AgentStep { step: 3, tool: None, args: None, tool_result: None, final_text: Some(msg.clone()), repaired_json: false });
+                return Some((steps, tools, msg));
+            }
             let msg = format!("Current date & time: {rd}.");
             steps.push(AgentStep { step: 2, tool: None, args: None, tool_result: None, final_text: Some(msg.clone()), repaired_json: false });
             return Some((steps, tools, msg));
@@ -1171,6 +1253,20 @@ fn extract_memory_command(user_msg: &str) -> Option<(String, String, String)> {
             let val = trimmed[lower.find("my name is ").unwrap() + 11..].trim().trim_end_matches('.');
             if !val.is_empty() {
                 return Some(("save".into(), "user_name".into(), val.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn extract_save_key(lower: &str) -> Option<String> {
+    for pat in ["save it as ", "remember it as ", "store it as ", "as "] {
+        if let Some(pos) = lower.find(pat) {
+            let rest = &lower[pos + pat.len()..];
+            let first = rest.split_whitespace().next().unwrap_or("");
+            let cleaned: String = first.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            if !cleaned.is_empty() && !["memory", "in", "to"].contains(&cleaned.as_str()) {
+                return Some(cleaned);
             }
         }
     }

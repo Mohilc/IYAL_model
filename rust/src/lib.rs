@@ -550,6 +550,11 @@ mod tests {
         )
         .unwrap();
         assert!(rep.get("test_hybrid_router").and_then(|x| x.get("accuracy")).and_then(|v| v.as_f64()).unwrap() >= 0.90);
+        let bin_kb = rep.get("binary_weights_kb").and_then(|v| v.as_f64()).unwrap_or(999.0);
+        assert!(bin_kb < 100.0, "Expected compact IYALR2 binary < 100 KB, got {bin_kb} KB");
+        let reloaded_r = HybridRouter::new(&tmp.join("m.json"));
+        let r_cls = reloaded_r.classify("Explain what quantization Q4_K_M means in two sentences.");
+        assert_eq!(r_cls.route.as_str(), "DIRECT");
         let sft_content = std::fs::read_to_string(tmp.join("sft_train.jsonl")).unwrap();
         let (today_iso, _, _, _, _) = math::format_unix_datetime(math::current_unix_secs(), "UTC");
         assert!(sft_content.contains(&today_iso), "Expected dynamic recent date {today_iso} in sft_train.jsonl");
@@ -598,6 +603,13 @@ mod tests {
         assert_eq!(dt.tool_calls_made, 1);
         let (today_ist, _, _, _, _) = math::format_unix_datetime(math::current_unix_secs(), "Asia/Kolkata");
         assert!(dt.final_answer.contains(&today_ist) && dt.final_answer.contains("Asia/Kolkata"));
+
+        // 2-step date + memory chain + empty-final schema guard
+        let dt_save = sym.run("Check today's UTC time and save it as last_check in memory.");
+        assert_eq!(dt_save.tool_calls_made, 2);
+        assert_eq!(sym.memory.get_fact("last_check").map(|v| v.contains(&today_ist[..7])).unwrap_or(false), true);
+        let empty_turn = parse_agent_turn("{\"final\":\"\"}");
+        assert!(empty_turn.repaired && empty_turn.final_text.is_none());
     }
 
     fn write_synthetic_tiny_gguf(path: &Path, dim: usize, n_heads: usize, n_kv: usize, ff: usize, vocab: &[&str], tensor_q8: bool) {
