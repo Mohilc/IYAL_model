@@ -34,8 +34,22 @@ SINGLE_CONTEXT_MASTER_PROMPT = (
 
 
 def check_training_hardware(force_cpu: bool = False) -> bool:
-    """Verify CUDA GPU or ample CPU RAM before downloading multi-GB model weights."""
+    """Verify CUDA GPU, compatible packages, and ample CPU RAM before downloading multi-GB model weights."""
     avail_gb = psutil.virtual_memory().available / (1024**3)
+    try:
+        from importlib import metadata as importlib_metadata
+        ao_ver = importlib_metadata.version("torchao")
+        parts = tuple(int(x) for x in ao_ver.split(".")[:2] if x.isdigit())
+        if len(parts) == 2 and parts < (0, 16):
+            print(
+                f"Incompatible `torchao` {ao_ver} detected (< 0.16.0 causes transformers save ImportError).\n"
+                "Fix before running: `pip uninstall -y torchao` (recommended for bitsandbytes QLoRA) "
+                "or `pip install -U \"torchao>=0.16.0\"`.",
+                file=sys.stderr,
+            )
+            return False
+    except Exception:
+        pass
     try:
         import torch  # noqa: F401
     except ImportError:
