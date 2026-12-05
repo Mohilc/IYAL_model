@@ -86,6 +86,15 @@ fn shuffle_with_seed<T>(slice: &mut [T], mut seed: u64) {
 }
 
 pub fn generate_datasets(out_dir: &Path) -> Result<JsonValue, String> {
+    generate_datasets_with_extra(out_dir, &[], &[], &[])
+}
+
+pub fn generate_datasets_with_extra(
+    out_dir: &Path,
+    extra_sft: &[JsonValue],
+    extra_dpo: &[JsonValue],
+    extra_rtr: &[(String, String, String)],
+) -> Result<JsonValue, String> {
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let mut sft: [Vec<JsonValue>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut dpo: [Vec<JsonValue>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -344,6 +353,48 @@ pub fn generate_datasets(out_dir: &Path) -> Result<JsonValue, String> {
     ];
     for &(txt, rt, tl) in &extra_train {
         rtr[0].push((txt.into(), rt.into(), tl.into()));
+    }
+
+    // Merge continuous alignment / curated user feedback into TRAIN only while guaranteeing 0 train/val/test leakage
+    let held_out_rtr: HashSet<String> = rtr[1]
+        .iter()
+        .chain(rtr[2].iter())
+        .map(|(t, _, _)| t.trim().to_lowercase())
+        .collect();
+    let held_out_sft: HashSet<String> = sft[1]
+        .iter()
+        .chain(sft[2].iter())
+        .filter_map(|rec| {
+            rec.get("messages")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.get(1))
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str())
+                .map(|s| s.trim().to_lowercase())
+        })
+        .collect();
+    let mut seen_train_rtr: HashSet<String> = rtr[0].iter().map(|(t, _, _)| t.trim().to_lowercase()).collect();
+    for (txt, rt, tl) in extra_rtr {
+        let key = txt.trim().to_lowercase();
+        if !key.is_empty() && !held_out_rtr.contains(&key) && seen_train_rtr.insert(key) {
+            rtr[0].push((txt.clone(), rt.clone(), tl.clone()));
+        }
+    }
+    for rec in extra_sft {
+        let prompt_key = rec
+            .get("messages")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.get(1))
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+            .map(|s| s.trim().to_lowercase())
+            .unwrap_or_default();
+        if !prompt_key.is_empty() && !held_out_sft.contains(&prompt_key) {
+            sft[0].push(rec.clone());
+        }
+    }
+    for rec in extra_dpo {
+        dpo[0].push(rec.clone());
     }
 
     let split_names = ["train", "val", "test"];

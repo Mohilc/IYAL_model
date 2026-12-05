@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::alignment::AlignmentPipeline;
 use crate::esp32::{ConfirmationFn, Esp32Bridge, StepFn, TokenFn};
 use crate::hardware::{detect_device, recommend_model, DeviceProfile, ModelRecommendation};
 use crate::http::http_post_stream;
@@ -13,6 +14,7 @@ use crate::memory::MemoryStore;
 use crate::model::ModelRegistry;
 use crate::prompts::build_routed_system_prompt;
 use crate::rag::LocalRagStore;
+use crate::retrieval::{format_context_block, ConfidenceGatedRetriever, ExternalRetriever};
 use crate::router::{HybridRouter, RouteDecision, RouteKind};
 use crate::schema::{parse_agent_turn, AGENT_GBNF_GRAMMAR};
 use crate::tokenizer::BpeTokenizer;
@@ -46,6 +48,8 @@ pub struct AgentResult {
     pub latency_ms: f64,
     pub ttft_ms: f64,
     pub tokens_per_sec: f64,
+    pub retrieval_source: String,
+    pub local_confidence: f64,
 }
 
 pub struct AgentEngine {
@@ -62,6 +66,8 @@ pub struct AgentEngine {
     pub rag: LocalRagStore,
     pub memory: MemoryStore,
     pub esp32: Esp32Bridge,
+    pub retriever: ConfidenceGatedRetriever,
+    pub alignment: AlignmentPipeline,
     pub data_dir: Option<PathBuf>,
     native_cache: Option<(String, NativeTransformer, BpeTokenizer)>,
 }
@@ -104,6 +110,10 @@ impl AgentEngine {
         if let Some(dir) = data_dir {
             esp32.load_nodes_file(&dir.join("esp32_nodes.json"));
         }
+        let alignment = match data_dir {
+            Some(dir) => AlignmentPipeline::open(dir),
+            None => AlignmentPipeline::disabled(),
+        };
 
         Self {
             backend,
@@ -128,9 +138,20 @@ impl AgentEngine {
             rag,
             memory,
             esp32,
+            retriever: ConfidenceGatedRetriever::default(),
+            alignment,
             data_dir: data_dir.map(Path::to_path_buf),
             native_cache: None,
         }
+    }
+
+    pub fn register_retriever(&mut self, r: Box<dyn ExternalRetriever>) {
+        self.retriever.register(r);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_local_confidence_threshold(&mut self, threshold: f64) {
+        self.retriever.local_confidence_threshold = threshold.clamp(0.05, 0.99);
     }
 
     pub fn backend_name(&self) -> &'static str {
@@ -198,16 +219,27 @@ impl AgentEngine {
                     latency_ms: elapsed_ms,
                     ttft_ms: first_token_ms.unwrap_or(elapsed_ms),
                     tokens_per_sec: 0.0,
+                    retrieval_source: "symbolic_fsm".into(),
+                    local_confidence: 1.0,
                 };
             }
         }
-        let jev_hit = if self.backend != BackendKind::Mock && !self.rag.chunks.is_empty() {
-            Some(self.rag.search_jev(user_msg, 2, None))
+        let retrieval = if self.backend != BackendKind::Mock {
+            Some(self.retriever.resolve_context(user_msg, &mut self.rag, route.route, self.allow_online))
         } else {
             None
         };
-        if jev_hit.as_ref().is_some_and(|j| j.sufficient && (j.confidence >= 0.65 || route.route == RouteKind::Tool)) {
-            // Context already grounded by OKF+Jev: skip heavy tool schemas to save tokens and prevent spurious tool calls.
+        let retrieval_source = retrieval
+            .as_ref()
+            .map(|r| r.source_label.clone())
+            .unwrap_or_else(|| "none".into());
+        let local_confidence = retrieval.as_ref().map(|r| r.local_confidence).unwrap_or(0.0);
+        let used_external = retrieval.as_ref().is_some_and(|r| r.used_external);
+        if retrieval
+            .as_ref()
+            .is_some_and(|r| r.used_external || (r.jev.sufficient && (r.local_confidence >= 0.65 || route.route == RouteKind::Tool)))
+        {
+            // Context grounded by local OKF+Jev or real-time external retrieval: keep tool overhead off.
             route.route = RouteKind::Direct;
         }
         let nodes = self.esp32.list_nodes();
@@ -220,20 +252,10 @@ impl AgentEngine {
             &nodes,
         );
         let mut jev_summary_fallback: Option<String> = None;
-        if let Some(jev) = jev_hit {
-            if jev.sufficient && !jev.hits.is_empty() {
-                if let Some(first) = jev.hits.first() {
-                    let short: String = first.snippet.chars().take(240).collect();
-                    jev_summary_fallback = Some(format!("[OKF+Jev: {}] {}", first.title, short));
-                }
-                sys_prompt.push_str(&format!(
-                    "\n\n[OKF+Jev Verified Context | type={} | conf={:.2}]",
-                    jev.doc_type, jev.confidence
-                ));
-                for h in &jev.hits {
-                    let short: String = h.snippet.chars().take(240).collect();
-                    sys_prompt.push_str(&format!("\n- ({}: {}) {}", h.okf_type, h.title, short));
-                }
+        if let Some(ref out) = retrieval {
+            if let Some((block, fb)) = format_context_block(out) {
+                jev_summary_fallback = fb;
+                sys_prompt.push_str(&block);
             }
         }
 
@@ -344,6 +366,17 @@ impl AgentEngine {
         }
 
         let final_str = final_answer.unwrap_or_else(|| format!("Reached step limit ({}).", self.max_steps));
+        let any_repaired = steps.iter().any(|s| s.repaired_json);
+        if self.backend != BackendKind::Mock {
+            self.alignment.maybe_capture_auto_telemetry(
+                user_msg,
+                route.route.as_str(),
+                &final_str,
+                local_confidence,
+                any_repaired,
+                used_external,
+            );
+        }
         if self.rag.path.is_some() {
             self.memory.add_turn(session_id, "user", user_msg);
             self.memory.add_turn(session_id, "assistant", &final_str);
@@ -362,6 +395,8 @@ impl AgentEngine {
             latency_ms: elapsed_ms,
             ttft_ms: first_token_ms.unwrap_or(elapsed_ms),
             tokens_per_sec: tps,
+            retrieval_source,
+            local_confidence,
         }
     }
 
@@ -993,7 +1028,20 @@ impl AgentEngine {
                         ("error", JsonValue::String("Offline privacy mode is active.".into())),
                     ])
                 } else {
-                    json_obj([("status", JsonValue::String("ok".into())), ("note", JsonValue::String("Online search enabled.".into()))])
+                    let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let docs = self.retriever.fetch_live_only(query, true, 2);
+                    let arr = docs
+                        .into_iter()
+                        .map(|d| {
+                            json_obj([
+                                ("source", JsonValue::String(d.source)),
+                                ("title", JsonValue::String(d.title)),
+                                ("snippet", JsonValue::String(d.snippet)),
+                                ("timestamp", JsonValue::String(d.timestamp_iso)),
+                            ])
+                        })
+                        .collect();
+                    json_obj([("status", JsonValue::String("ok".into())), ("results", JsonValue::Array(arr))])
                 }
             }
             "memory_store" => {

@@ -12,8 +12,10 @@ mod memory;
 pub mod model;
 mod prompts;
 pub mod quantization;
+pub mod alignment;
 mod rag;
-mod router;
+pub mod retrieval;
+pub mod router;
 mod schema;
 pub mod tensor;
 pub mod tokenizer;
@@ -105,6 +107,7 @@ fn print_usage() {
            chat                               Interactive CLI chat\n  \
            ui [--host 127.0.0.1] [--port 8765] [--open]  Start local Web UI\n  \
            bench                              Run 50-prompt deterministic suite\n  \
+           align status|feedback|curate       Manage continuous alignment telemetry & retrain router\n  \
            gen-data | train-router | router-bench | ingest <path> | setup | prompt"
     );
 }
@@ -135,6 +138,10 @@ pub fn cli_main() {
     let mut open_browser = false;
     let mut trace = false;
     let mut out_path: Option<PathBuf> = None;
+    let mut chosen_arg: Option<String> = None;
+    let mut rejected_arg: Option<String> = None;
+    let mut route_arg = String::from("TOOL");
+    let mut reason_arg = String::from("cli_feedback");
     let mut positional: Vec<String> = Vec::new();
 
     let mut i = 1;
@@ -162,6 +169,22 @@ pub fn cli_main() {
             }
             "--out" if i + 1 < args.len() => {
                 out_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--chosen" if i + 1 < args.len() => {
+                chosen_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--rejected" if i + 1 < args.len() => {
+                rejected_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--route" if i + 1 < args.len() => {
+                route_arg = args[i + 1].clone();
+                i += 2;
+            }
+            "--reason" if i + 1 < args.len() => {
+                reason_arg = args[i + 1].clone();
                 i += 2;
             }
             "--open" => {
@@ -360,6 +383,39 @@ pub fn cli_main() {
                 elapsed_us,
                 elapsed_us / (rows.len().max(1) as f64)
             );
+        }
+        "align" => {
+            let sub = positional.get(1).map(String::as_str).unwrap_or("status");
+            let pipe = alignment::AlignmentPipeline::open(&data_dir);
+            match sub {
+                "status" => println!("{}", pipe.status_json().to_json_string()),
+                "feedback" => {
+                    let prompt = positional.get(2).map(String::as_str).unwrap_or("");
+                    let chosen = chosen_arg.as_deref().unwrap_or("");
+                    match pipe.record_user_feedback(prompt, &route_arg, chosen, rejected_arg.as_deref(), &reason_arg) {
+                        Ok(s) => println!("{}", s.to_json().to_json_string()),
+                        Err(e) => {
+                            eprintln!("Alignment feedback error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                "curate" => {
+                    match pipe.curate_and_realign_router(
+                        Path::new("finetune/data"),
+                        Path::new("models/iyal_router_model.json"),
+                        Path::new("models/iyal_router_model.bin"),
+                        Path::new("benchmarks/router_eval_report_rust.json"),
+                    ) {
+                        Ok(rep) => println!("{}", rep.to_json_string()),
+                        Err(e) => {
+                            eprintln!("Alignment curate error: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                _ => eprintln!("Usage: iyal align <status|feedback \"<prompt>\" --chosen '<json>'|curate>"),
+            }
         }
         "ui" => {
             let mut eng = AgentEngine::new(backend, &weights, Some(&data_dir));
@@ -858,6 +914,106 @@ mod tests {
         raw[100] ^= 0xFF;
         std::fs::write(&iyal_path, raw).unwrap();
         assert!(compiler::verify_iyal(&iyal_path).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_confidence_gated_retrieval_and_continuous_alignment() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let tmp = std::env::temp_dir().join("iyal_hybrid_arch_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let ext_hits = Arc::new(AtomicUsize::new(0));
+        let ext_hits_srv = Arc::clone(&ext_hits);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let feed_port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for conn in listener.incoming().take(3) {
+                if let Ok(mut s) = conn {
+                    let mut buf = [0u8; 2048];
+                    let _ = io::Read::read(&mut s, &mut buf);
+                    ext_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let body = "{\"results\":[{\"title\":\"Quantum Telemetry Release 2027\",\"snippet\":\"IYAL Q-Sync uses port 9443 with AES-GCM local sessions.\",\"url\":\"http://localhost/feed\"}]}";
+                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                    let _ = io::Write::write_all(&mut s, resp.as_bytes());
+                }
+            }
+        });
+
+        let mut eng = AgentEngine::new(BackendKind::Native, Path::new("../models/iyal_router_model.json"), Some(&tmp));
+        let _ = eng.rag.ingest_text(
+            "notes/gpio_local.md",
+            "---\ntype: hardware\ntitle: Room1 Cooling Relay\ntags: [gpio, fan, relay]\ntrust: canonical\n---\nRoom1 cooling fan relay is wired to GPIO 26."
+        );
+        eng.register_retriever(Box::new(retrieval::LocalHttpFeedRetriever::new(
+            "local_test_feed",
+            format!("http://127.0.0.1:{feed_port}/feed"),
+        )));
+
+        // 1. Threshold MET locally (>= 0.56): external retriever MUST NOT be invoked!
+        let local_out = eng.retriever.resolve_context(
+            "Which GPIO pin controls the room1 cooling fan relay?",
+            &mut eng.rag,
+            router::RouteKind::Direct,
+            false,
+        );
+        assert!(!local_out.used_external);
+        assert_eq!(local_out.source_label, "local_okf");
+        assert!(local_out.local_confidence >= 0.56);
+        assert_eq!(ext_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Threshold UNMET locally (< 0.56): real-time external retriever IS invoked & cached locally
+        let ext_out = eng.retriever.resolve_context(
+            "What port does Quantum Telemetry Release 2027 use?",
+            &mut eng.rag,
+            router::RouteKind::Direct,
+            false,
+        );
+        assert!(ext_out.used_external);
+        assert_eq!(ext_out.source_label, "external:local_test_feed");
+        assert_eq!(ext_hits.load(Ordering::SeqCst), 1);
+        assert!(ext_out.ingested_chunks >= 1);
+
+        // 3. Repeat question hits cached local OKF+RAG (0 extra external calls!)
+        let cached_out = eng.retriever.resolve_context(
+            "What port does Quantum Telemetry Release 2027 use?",
+            &mut eng.rag,
+            router::RouteKind::Direct,
+            false,
+        );
+        assert!(!cached_out.used_external);
+        assert_eq!(cached_out.source_label, "local_okf");
+        assert_eq!(ext_hits.load(Ordering::SeqCst), 1);
+
+        // 4. Full AgentEngine run with LocalHttpFeedRetriever on unseen query resolves cleanly
+        let unseen = eng.run("What version protocol does Quantum Telemetry Release 2027 enable?");
+        assert!(!unseen.final_answer.is_empty());
+
+        // 5. Continuous alignment feedback capture + dataset merge + IYALR2 router realignment
+        eng.alignment
+            .record_user_feedback(
+                "What port does Quantum Telemetry Release 2027 use?",
+                "DIRECT",
+                "{\"final\":\"IYAL Q-Sync uses port 9443.\"}",
+                Some("{\"final\":\"I do not know future telemetry ports.\"}"),
+                "human_correction",
+            )
+            .unwrap();
+        let st = eng.alignment.status_json();
+        assert_eq!(st.get("dpo_candidates").and_then(|v| v.as_f64()), Some(1.0));
+        let ds_dir = tmp.join("ds");
+        let curated = eng
+            .alignment
+            .curate_and_realign_router(&ds_dir, &tmp.join("r.json"), &tmp.join("r.bin"), &tmp.join("rep.json"))
+            .unwrap();
+        assert_eq!(curated.get("status").and_then(|v| v.as_str()), Some("realigned"));
+        assert_eq!(curated.get("curated_dpo").and_then(|v| v.as_f64()), Some(1.0));
+        let dpo_train_txt = std::fs::read_to_string(ds_dir.join("dpo_train.jsonl")).unwrap();
+        assert!(dpo_train_txt.contains("Quantum Telemetry Release 2027"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -13,6 +13,8 @@ use crate::compiler::{auto_optimize_hardware, compile_gguf_to_iyal, IyalProfile}
 use crate::hardware::list_model_catalog;
 use crate::json::{json_obj, parse_json, JsonValue};
 use crate::model::{discovery::discover_all_models, gguf::parse_gguf, inspect_path_record, ModelRegistry};
+use crate::retrieval::LocalHttpFeedRetriever;
+use crate::router::HybridRouter;
 use crate::tensor::CpuFeatures;
 
 pub fn is_local_lan_host(host: &str) -> bool {
@@ -444,6 +446,8 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         let resp = json_obj([
             ("final_answer", JsonValue::String(res.final_answer)),
             ("route", JsonValue::String(res.route.route.as_str().into())),
+            ("retrieval_source", JsonValue::String(res.retrieval_source)),
+            ("local_confidence", JsonValue::Number(res.local_confidence)),
             ("tool_calls_made", JsonValue::Number(res.tool_calls_made as f64)),
             ("ttft_ms", JsonValue::Number(res.ttft_ms)),
             ("latency_ms", JsonValue::Number(res.latency_ms)),
@@ -505,6 +509,8 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                 ("type", JsonValue::String("done".into())),
                 ("final_answer", JsonValue::String(res.final_answer)),
                 ("route", JsonValue::String(res.route.route.as_str().into())),
+                ("retrieval_source", JsonValue::String(res.retrieval_source)),
+                ("local_confidence", JsonValue::Number(res.local_confidence)),
                 ("tool_calls_made", JsonValue::Number(res.tool_calls_made as f64)),
                 ("ttft_ms", JsonValue::Number(res.ttft_ms)),
                 ("latency_ms", JsonValue::Number(res.latency_ms)),
@@ -939,6 +945,72 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                 write_http(&mut stream, 400, "application/json", err.to_json_string().as_bytes());
             }
         }
+        return;
+    }
+
+    if method == "GET" && path == "/api/align/status" {
+        let eng = state.engine.lock().unwrap();
+        let st = eng.alignment.status_json();
+        write_http(&mut stream, 200, "application/json", st.to_json_string().as_bytes());
+        return;
+    }
+
+    if method == "POST" && path == "/api/align/feedback" {
+        let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
+        let prompt = req_json.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+        let route = req_json.get("route").and_then(|v| v.as_str()).unwrap_or("TOOL");
+        let chosen = req_json.get("chosen").and_then(|v| v.as_str()).unwrap_or("");
+        let rejected = req_json.get("rejected").and_then(|v| v.as_str());
+        let reason = req_json.get("reason").and_then(|v| v.as_str()).unwrap_or("user_feedback");
+        let eng = state.engine.lock().unwrap();
+        match eng.alignment.record_user_feedback(prompt, route, chosen, rejected, reason) {
+            Ok(sample) => write_http(&mut stream, 200, "application/json", sample.to_json().to_json_string().as_bytes()),
+            Err(e) => {
+                let err = json_obj([("error", JsonValue::String(e))]);
+                write_http(&mut stream, 400, "application/json", err.to_json_string().as_bytes());
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && path == "/api/align/curate" {
+        let mut eng = state.engine.lock().unwrap();
+        let w_json = eng.router.weights_json_path.clone();
+        let w_bin = eng.router.weights_bin_path.clone();
+        match eng.alignment.curate_and_realign_router(
+            Path::new("finetune/data"),
+            &w_json,
+            &w_bin,
+            Path::new("benchmarks/router_eval_report_rust.json"),
+        ) {
+            Ok(rep) => {
+                eng.router = HybridRouter::new(&w_json);
+                write_http(&mut stream, 200, "application/json", rep.to_json_string().as_bytes());
+            }
+            Err(e) => {
+                let err = json_obj([("error", JsonValue::String(e))]);
+                write_http(&mut stream, 400, "application/json", err.to_json_string().as_bytes());
+            }
+        }
+        return;
+    }
+
+    if method == "POST" && path == "/api/retrieval/config" {
+        let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
+        let mut eng = state.engine.lock().unwrap();
+        if let Some(th) = req_json.get("local_confidence_threshold").and_then(|v| v.as_f64()) {
+            eng.set_local_confidence_threshold(th);
+        }
+        if let Some(url) = req_json.get("feed_url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            let label = req_json.get("label").and_then(|v| v.as_str()).unwrap_or("custom_feed");
+            eng.register_retriever(Box::new(LocalHttpFeedRetriever::new(label, url)));
+        }
+        let ok = json_obj([
+            ("status", JsonValue::String("ok".into())),
+            ("local_confidence_threshold", JsonValue::Number(eng.retriever.local_confidence_threshold)),
+            ("retrievers_count", JsonValue::Number(eng.retriever.retrievers.len() as f64)),
+        ]);
+        write_http(&mut stream, 200, "application/json", ok.to_json_string().as_bytes());
         return;
     }
 
