@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::math::{current_unix_secs, format_unix_datetime};
+
 pub const SINGLE_CONTEXT_MASTER_PROMPT: &str = r#"You are IYAL, a fast private edge assistant controlling tools and room1 ESP32 nodes. Output ONLY valid JSON:
 - Tool: {"tool":"<name>","args":{...}}
 - Final: {"final":"concise reply"}
@@ -42,6 +44,8 @@ pub fn build_routed_system_prompt(
     if thinking_enabled {
         sections.push("REASONING: /think".into());
     }
+    let (today_iso, _, _, _, _) = format_unix_datetime(current_unix_secs(), "UTC");
+    sections.push(format!("TODAY_UTC: {today_iso}"));
     if !direct_only {
         sections.push(format!(
             "ONLINE_SEARCH: {}",

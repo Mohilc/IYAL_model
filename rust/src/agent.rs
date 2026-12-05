@@ -1,7 +1,7 @@
 //! Pure-Rust ReAct agent orchestrator with constrained JSON/GBNF, memory, RAG, and ESP32.
 
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use crate::esp32::{ConfirmationFn, Esp32Bridge, StepFn, TokenFn};
 use crate::hardware::{detect_device, recommend_model, DeviceProfile, ModelRecommendation};
@@ -777,17 +777,38 @@ impl AgentEngine {
         }
 
         // State F: Datetime, explicit note search, offline web gate
-        if lower.contains("local time")
+        let wants_datetime = (lower.contains("local time")
             || lower.contains("what time")
             || lower.contains("current time")
             || lower.contains("today's date")
-            || lower.contains("date and time")
-        {
-            let tz = if lower.contains("utc") { "UTC" } else if lower.contains("kolkata") { "Asia/Kolkata" } else { "local" };
+            || lower.contains("todays date")
+            || lower.contains("current date")
+            || lower.contains("what date")
+            || lower.contains("what is the date")
+            || lower.contains("date today")
+            || lower.contains("what year is it")
+            || lower.contains("what month is it")
+            || lower.contains("date and time"))
+            && !lower.contains("save")
+            && !lower.contains("remember");
+        if wants_datetime {
+            let tz = if lower.contains("utc") {
+                "UTC"
+            } else if lower.contains("kolkata") || lower.contains("india") || lower.contains("ist") {
+                "Asia/Kolkata"
+            } else if lower.contains("new_york") || lower.contains("new york") {
+                "America/New_York"
+            } else if lower.contains("london") {
+                "Europe/London"
+            } else if lower.contains("tokyo") {
+                "Asia/Tokyo"
+            } else {
+                "local"
+            };
             let r1 = self.run_tool_step(1, "datetime_now", json_obj([("timezone", JsonValue::String(tz.into()))]), confirm, on_step, &mut steps);
             tools += 1;
             let rd = r1.get("readable").and_then(|v| v.as_str()).unwrap_or("unknown");
-            let msg = format!("Current time: {rd}.");
+            let msg = format!("Current date & time: {rd}.");
             steps.push(AgentStep { step: 2, tool: None, args: None, tool_result: None, final_text: Some(msg.clone()), repaired_json: false });
             return Some((steps, tools, msg));
         }
@@ -848,11 +869,13 @@ impl AgentEngine {
             }
             "datetime_now" => {
                 let tz = args.get("timezone").and_then(|v| v.as_str()).unwrap_or("local");
-                let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let secs = crate::math::current_unix_secs();
+                let (iso_date, readable, _, _, _) = crate::math::format_unix_datetime(secs, tz);
                 json_obj([
                     ("timezone", JsonValue::String(tz.into())),
+                    ("iso_date", JsonValue::String(iso_date)),
+                    ("readable", JsonValue::String(readable)),
                     ("unix", JsonValue::Number(secs as f64)),
-                    ("readable", JsonValue::String(format!("epoch:{secs} ({tz})"))),
                 ])
             }
             "search_notes" => {
@@ -1068,7 +1091,7 @@ fn mock_decide(user_msg: &str, prior: &[AgentStep]) -> String {
         ])
         .to_json_string();
     }
-    if lower.contains("time") || lower.contains("date") {
+    if lower.contains("time") || lower.contains("today's date") || lower.contains("current date") || lower.contains("what date") || lower.contains("what year") {
         let tz = if lower.contains("utc") { "UTC" } else if lower.contains("kolkata") { "Asia/Kolkata" } else { "local" };
         return json_obj([
             ("tool", JsonValue::String("datetime_now".into())),

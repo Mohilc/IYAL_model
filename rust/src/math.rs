@@ -228,3 +228,58 @@ fn call_safe_fn(name: &str, args: &[f64]) -> Result<f64, String> {
         _ => Err(format!("Disallowed function '{name}' or arg count")),
     }
 }
+
+/// Convert days since 1970-01-01 to proleptic Gregorian `(year, month, day)` (Howard Hinnant algorithm).
+pub fn civil_from_days(days_since_unix_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_unix_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+/// Current UNIX timestamp in seconds.
+pub fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(1_796_472_000)
+}
+
+/// Format a UNIX timestamp cleanly without external crates; returns `(iso_date, readable, year, month, day)`.
+pub fn format_unix_datetime(unix_secs: i64, tz: &str) -> (String, String, i64, u32, u32) {
+    let low = tz.trim().to_lowercase();
+    let (offset_secs, label) = if low.contains("kolkata") || low == "ist" || low.contains("india") {
+        (5 * 3600 + 1800, "IST")
+    } else if low.contains("new_york") || low == "est" {
+        (-5 * 3600, "EST")
+    } else if low.contains("tokyo") || low == "jst" {
+        (9 * 3600, "JST")
+    } else if low.contains("london") || low == "gmt" {
+        (0, "GMT")
+    } else if low == "utc" {
+        (0, "UTC")
+    } else {
+        (0, "UTC")
+    };
+    let shifted = unix_secs + offset_secs;
+    let days = shifted.div_euclid(86_400);
+    let rem = shifted.rem_euclid(86_400);
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    let (y, m, d) = civil_from_days(days);
+    let iso_date = format!("{y:04}-{m:02}-{d:02}");
+    let readable = if low == "utc" || tz.trim().eq_ignore_ascii_case(label) {
+        format!("{iso_date} {hh:02}:{mm:02}:{ss:02} {label}")
+    } else {
+        format!("{iso_date} {hh:02}:{mm:02}:{ss:02} {label} ({tz})")
+    };
+    (iso_date, readable, y, m, d)
+}

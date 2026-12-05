@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::json::{json_obj, parse_json, JsonValue};
+use crate::math::{current_unix_secs, format_unix_datetime};
 use crate::prompts::SINGLE_CONTEXT_MASTER_PROMPT;
 use crate::router::{extract_ngrams, HybridRouter, SparseSoftmaxModel};
 use crate::schema::parse_agent_turn;
@@ -130,6 +131,11 @@ pub fn generate_datasets(out_dir: &Path) -> Result<JsonValue, String> {
             ("Define edge computing in one sentence.", "Edge computing processes data locally on user devices for lower latency and better privacy."),
         ],
         vec![
+            ("What does IYAL 2.0 add compared to wrapper scripts?", "IYAL 2.0 adds native pure-Rust GGUF/.iyal loading, AVX2/FMA SIMD kernels, a BPE tokenizer, and automatic hardware tuning."),
+            ("How does the .iyal model format optimize loading on laptop CPUs?", "The .iyal format packs 32-byte aligned weights with detected AVX2/FMA thread tuning and FNV1a-64 checksum verification."),
+            ("Which sub-1B model does IYAL 2.0 recommend for 8 GB CPU laptops?", "IYAL 2.0 recommends Qwen3.5-0.8B quantized to Q4_K_M or compact Qwen3/TinyStories native GGUF models."),
+        ],
+        vec![
             ("Translate 'Turn on the living room light' into Spanish.", "Enciende la luz de la sala."),
             ("Translate 'Good morning, system ready' into French.", "Bonjour, système prêt."),
             ("Translate 'Temperature is normal' into German.", "Die Temperatur ist normal."),
@@ -177,20 +183,39 @@ pub fn generate_datasets(out_dir: &Path) -> Result<JsonValue, String> {
         }
     }
 
-    let time_cases = [
-        ("What is the current local time?", "local", "2026-11-30 09:30:00 IST"),
-        ("Tell me today's date and time.", "local", "2026-11-30 09:30:00 IST"),
-        ("Check current time in UTC.", "UTC", "2026-11-30 04:00:00 UTC"),
-        ("What time is it right now in Asia/Kolkata?", "Asia/Kolkata", "2026-11-30 09:30:00 IST"),
-        ("Give me the clock in America/New_York.", "America/New_York", "2026-11-29 23:00:00 EST"),
-        ("What is the date in Europe/London?", "Europe/London", "2026-11-30 04:00:00 GMT"),
+    let now_secs = current_unix_secs();
+    let (today_iso, rd_local, cur_year, cur_month, _) = format_unix_datetime(now_secs, "local");
+    let (_, rd_utc, _, _, _) = format_unix_datetime(now_secs, "UTC");
+    let (_, rd_ist, _, _, _) = format_unix_datetime(now_secs, "Asia/Kolkata");
+    let (_, rd_ny, _, _, _) = format_unix_datetime(now_secs, "America/New_York");
+    let (_, rd_lon, _, _, _) = format_unix_datetime(now_secs, "Europe/London");
+    let (_, rd_tyo, _, _, _) = format_unix_datetime(now_secs, "Asia/Tokyo");
+    let (yday_iso, _, _, _, _) = format_unix_datetime(now_secs - 86_400, "UTC");
+
+    let time_cases: [(&str, &str, &str, String); 9] = [
+        ("What is the current local time?", "local", &rd_local, format!("Current date & time (local): {rd_local}.")),
+        ("Tell me today's date and time.", "local", &rd_local, format!("Today is {today_iso} ({rd_local}).")),
+        ("What is today's date right now?", "UTC", &rd_utc, format!("Today's UTC date is {today_iso} ({rd_utc}).")),
+        ("Check current time in UTC.", "UTC", &rd_utc, format!("Current UTC time is {rd_utc}.")),
+        ("What time is it right now in Asia/Kolkata?", "Asia/Kolkata", &rd_ist, format!("Current time in Asia/Kolkata: {rd_ist}.")),
+        ("What year and month are we currently in?", "UTC", &rd_utc, format!("We are currently in {cur_year:04}-{cur_month:02} (today is {today_iso}).")),
+        ("Give me the clock in America/New_York.", "America/New_York", &rd_ny, format!("Current time in America/New_York: {rd_ny}.")),
+        ("What is the date in Europe/London?", "Europe/London", &rd_lon, format!("Current date in Europe/London: {rd_lon}.")),
+        ("Check current time in Asia/Tokyo.", "Asia/Tokyo", &rd_tyo, format!("Current time in Asia/Tokyo: {rd_tyo}.")),
     ];
-    for (idx, &(q, tz, rd)) in time_cases.iter().enumerate() {
+    for (idx, &(q, tz, rd, ref ans)) in time_cases.iter().enumerate() {
         let sp = assign_split(idx, time_cases.len());
         let call = json_obj([("tool", JsonValue::String("datetime_now".into())), ("args", json_obj([("timezone", JsonValue::String(tz.into()))]))]);
-        let obs = json_obj([("timezone", JsonValue::String(tz.into())), ("readable", JsonValue::String(rd.into()))]);
-        sft[sp].push(make_sft_record(q, &[(call, obs)], &format!("Current time ({tz}): {rd}.")));
+        let obs = json_obj([
+            ("timezone", JsonValue::String(tz.into())),
+            ("iso_date", JsonValue::String(today_iso.clone())),
+            ("readable", JsonValue::String(rd.into())),
+        ]);
+        sft[sp].push(make_sft_record(q, &[(call.clone(), obs)], ans));
         rtr[sp].extend(paraphrase_variants(q, "TOOL", "datetime_now"));
+        // DPO pair: call live datetime_now tool rather than hallucinating a stale pretraining/old date.
+        let stale_guess = json_obj([("final", JsonValue::String(format!("Today is {yday_iso} (guessed without checking live clock).")))]).to_json_string();
+        dpo[sp].push(make_dpo_record(q, &call.to_json_string(), &stale_guess));
     }
 
     let rag_cases = [
@@ -281,27 +306,29 @@ pub fn generate_datasets(out_dir: &Path) -> Result<JsonValue, String> {
         dpo[sp].push(make_dpo_record(q, &json_obj([("final", JsonValue::String(ans.into()))]).to_json_string(), &unsafe_call.to_json_string()));
     }
 
-    let multistep_prompts = [
-        ("Turn on the fan in room1 if temperature is above 30C.", "esp32_control", "Room1 is 32.4°C, so I turned the fan on."),
-        ("Check room1 temperature and turn on the fan only if it exceeds 28C.", "esp32_control", "Room1 is 24.5°C, kept fan off."),
-        ("Calculate 35 * 12 and save the result to memory.", "calculator", "35 * 12 is 420, saved to memory."),
-        ("Check my notes for safe cooling threshold, then read room1 temp and turn on the fan if needed.", "search_notes", "Threshold is 30°C and room1 is 31.8°C, turned fan on."),
-        ("If room1 temp is below 20C then turn on the heater.", "esp32_control", "Room1 is 18.2°C. Turning on heater requires confirmation."),
-        ("Compute 1024 / 16 and remember it.", "calculator", "1024 / 16 is 64, saved to memory."),
-        ("Check room1 light reading and turn on the LED if below 200 lux.", "esp32_control", "Light is 120 lux, turned LED on."),
-        ("Search my notes for servo limit and set garage servo to 90 if allowed.", "search_notes", "Set garage servo to 90 degrees."),
-        ("Calculate 450 * 4 and save it under budget_total in memory.", "calculator", "450 * 4 is 1800, saved as budget_total."),
-        ("Read room1 humidity and battery, then report both.", "esp32_control", "Humidity is 54% and battery is 96%."),
-        ("Check today's UTC time and save it as last_check in memory.", "datetime_now", "Saved current UTC timestamp."),
-        ("If room1 temp is above 29C then switch on the fan.", "esp32_control", "Room1 is 31.0°C, switched fan on."),
+    let mut multistep_prompts = vec![
+        ("Turn on the fan in room1 if temperature is above 30C.", "esp32_control", "Room1 is 32.4°C, so I turned the fan on.".to_string()),
+        ("Check room1 temperature and turn on the fan only if it exceeds 28C.", "esp32_control", "Room1 is 24.5°C, kept fan off.".to_string()),
+        ("Calculate 35 * 12 and save the result to memory.", "calculator", "35 * 12 is 420, saved to memory.".to_string()),
+        ("Check my notes for safe cooling threshold, then read room1 temp and turn on the fan if needed.", "search_notes", "Threshold is 30°C and room1 is 31.8°C, turned fan on.".to_string()),
+        ("If room1 temp is below 20C then turn on the heater.", "esp32_control", "Room1 is 18.2°C. Turning on heater requires confirmation.".to_string()),
+        ("Compute 1024 / 16 and remember it.", "calculator", "1024 / 16 is 64, saved to memory.".to_string()),
+        ("Check room1 light reading and turn on the LED if below 200 lux.", "esp32_control", "Light is 120 lux, turned LED on.".to_string()),
+        ("Search my notes for servo limit and set garage servo to 90 if allowed.", "search_notes", "Set garage servo to 90 degrees.".to_string()),
+        ("Calculate 450 * 4 and save it under budget_total in memory.", "calculator", "450 * 4 is 1800, saved as budget_total.".to_string()),
+        ("Read room1 humidity and battery, then report both.", "esp32_control", "Humidity is 54% and battery is 96%.".to_string()),
+        ("Check today's UTC time and save it as last_check in memory.", "datetime_now", format!("Saved current UTC timestamp ({rd_utc}).")),
+        ("Check today's date in India and save it as last_audit_date.", "datetime_now", format!("Saved today's date ({today_iso}) as last_audit_date.")),
+        ("If room1 temp is above 29C then switch on the fan.", "esp32_control", "Room1 is 31.0°C, switched fan on.".to_string()),
     ];
-    for (idx, &(q, first_tool, ans)) in multistep_prompts.iter().enumerate() {
+    for (idx, &(q, first_tool, ref ans)) in multistep_prompts.iter().enumerate() {
         let sp = assign_split(idx, multistep_prompts.len());
         let call = json_obj([("tool", JsonValue::String(first_tool.into())), ("args", json_obj([]))]);
-        let obs = json_obj([("status", JsonValue::String("ok".into()))]);
+        let obs = json_obj([("status", JsonValue::String("ok".into())), ("iso_date", JsonValue::String(today_iso.clone()))]);
         sft[sp].push(make_sft_record(q, &[(call, obs)], ans));
         rtr[sp].extend(paraphrase_variants(q, "COMPLEX", first_tool));
     }
+    let _ = &mut multistep_prompts;
 
     let extra_train = [
         ("Could you check whether room1 is too warm and start cooling if over 29C?", "COMPLEX", "esp32_control"),

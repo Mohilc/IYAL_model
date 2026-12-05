@@ -402,6 +402,10 @@ mod tests {
         assert_eq!(safe_eval_math("round(pi, 2)").unwrap(), 3.14);
         assert!(safe_eval_math("__import__('os')").is_err());
         assert!(safe_eval_math("2^50000").is_err());
+        assert_eq!(math::civil_from_days(0), (1970, 1, 1));
+        let (iso, rd, y, m, d) = math::format_unix_datetime(1_796_472_000, "Asia/Kolkata");
+        assert_eq!((iso.as_str(), y, m, d), ("2026-12-05", 2026, 12, 5));
+        assert!(rd.contains("17:30:00 IST") && rd.contains("Asia/Kolkata"));
     }
 
     #[test]
@@ -546,6 +550,10 @@ mod tests {
         )
         .unwrap();
         assert!(rep.get("test_hybrid_router").and_then(|x| x.get("accuracy")).and_then(|v| v.as_f64()).unwrap() >= 0.90);
+        let sft_content = std::fs::read_to_string(tmp.join("sft_train.jsonl")).unwrap();
+        let (today_iso, _, _, _, _) = math::format_unix_datetime(math::current_unix_secs(), "UTC");
+        assert!(sft_content.contains(&today_iso), "Expected dynamic recent date {today_iso} in sft_train.jsonl");
+        assert!(!sft_content.contains("2026-11-30"));
         let _ = std::fs::remove_dir_all(&tmp);
 
         let bench = run_benchmark(Path::new("../benchmarks/prompts_50.json"), BackendKind::Mock, None);
@@ -582,10 +590,14 @@ mod tests {
         let denied = sym.run("Turn on the heater in room1.");
         assert!(denied.final_answer.to_lowercase().contains("confirmation"));
 
-        // OKF + Jev knowledge lookup
+        // OKF + Jev knowledge lookup & real ISO calendar date
         let _ = sym.rag.ingest_path(Path::new("../knowledge"));
         let okf = sym.run("Which GPIO pin controls the room1 cooling fan relay?");
         assert!(okf.final_answer.contains("GPIO 26"));
+        let dt = sym.run("What is today's date in Asia/Kolkata?");
+        assert_eq!(dt.tool_calls_made, 1);
+        let (today_ist, _, _, _, _) = math::format_unix_datetime(math::current_unix_secs(), "Asia/Kolkata");
+        assert!(dt.final_answer.contains(&today_ist) && dt.final_answer.contains("Asia/Kolkata"));
     }
 
     fn write_synthetic_tiny_gguf(path: &Path, dim: usize, n_heads: usize, n_kv: usize, ff: usize, vocab: &[&str], tensor_q8: bool) {
