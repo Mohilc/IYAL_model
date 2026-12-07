@@ -5,6 +5,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::esp32::{ConfirmationFn, Esp32Bridge, StepFn, TokenFn};
 use crate::hardware::{detect_device, recommend_model, DeviceProfile, ModelRecommendation};
+#[cfg(any(feature = "backend-ollama", feature = "backend-llamaserver"))]
 use crate::http::http_post_stream;
 use crate::json::{json_obj, parse_json, JsonValue};
 use crate::math::safe_eval_math;
@@ -12,7 +13,11 @@ use crate::memory::MemoryStore;
 use crate::prompts::build_routed_system_prompt;
 use crate::rag::LocalRagStore;
 use crate::router::{HybridRouter, RouteDecision, RouteKind};
-use crate::schema::{parse_agent_turn, AGENT_GBNF_GRAMMAR};
+use crate::safety::validate_tool_call;
+#[cfg(feature = "backend-llamaserver")]
+use crate::schema::AGENT_GBNF_GRAMMAR;
+use crate::schema::parse_agent_turn;
+use crate::umm::UnifiedMemoryManager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -42,6 +47,9 @@ pub struct AgentResult {
     pub latency_ms: f64,
     pub ttft_ms: f64,
     pub tokens_per_sec: f64,
+    pub umm_pressure: String,
+    pub umm_pruned: usize,
+    pub umm_unpruned: usize,
 }
 
 pub struct AgentEngine {
@@ -58,6 +66,7 @@ pub struct AgentEngine {
     pub rag: LocalRagStore,
     pub memory: MemoryStore,
     pub esp32: Esp32Bridge,
+    pub umm: UnifiedMemoryManager,
 }
 
 impl AgentEngine {
@@ -98,6 +107,8 @@ impl AgentEngine {
         if let Some(dir) = data_dir {
             esp32.load_nodes_file(&dir.join("esp32_nodes.json"));
         }
+        let context_budget_tokens = 3000;
+        let umm = UnifiedMemoryManager::new(context_budget_tokens);
 
         Self {
             backend,
@@ -114,13 +125,14 @@ impl AgentEngine {
             allow_online: false,
             thinking_mode: "auto".into(),
             max_steps: 5,
-            context_budget_tokens: 3000,
+            context_budget_tokens,
             device,
             recommendation,
             router: HybridRouter::new(weights_path),
             rag,
             memory,
             esp32,
+            umm,
         }
     }
 
@@ -165,6 +177,16 @@ impl AgentEngine {
         if self.thinking_mode == "auto" && self.recommendation.thinking_default == "off" {
             route.use_thinking = false;
         }
+        let umm_plan = self.umm.prepare_turn(
+            user_msg,
+            route.route,
+            session_id,
+            self.context_budget_tokens,
+            &mut self.backend,
+            &mut self.model_name,
+            &mut self.rag,
+            &mut self.memory,
+        );
 
         if self.backend != BackendKind::Mock {
             if let Some((sym_steps, sym_tools, sym_ans)) =
@@ -177,8 +199,9 @@ impl AgentEngine {
                 if self.rag.path.is_some() {
                     self.memory.add_turn(session_id, "user", user_msg);
                     self.memory.add_turn(session_id, "assistant", &sym_ans);
-                    self.memory.maybe_summarize(session_id, 2600, 4);
+                    self.memory.maybe_summarize(session_id, umm_plan.effective_budget_tokens, 4);
                 }
+                self.umm.reclaim_after_task(session_id, &mut self.backend, &mut self.model_name, &mut self.rag, &mut self.memory);
                 let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
                 return AgentResult {
                     final_answer: sym_ans,
@@ -188,11 +211,14 @@ impl AgentEngine {
                     latency_ms: elapsed_ms,
                     ttft_ms: first_token_ms.unwrap_or(elapsed_ms),
                     tokens_per_sec: 0.0,
+                    umm_pressure: umm_plan.pressure.as_str().into(),
+                    umm_pruned: umm_plan.pruned_now,
+                    umm_unpruned: umm_plan.unpruned_now,
                 };
             }
         }
         let jev_hit = if self.backend != BackendKind::Mock && !self.rag.chunks.is_empty() {
-            Some(self.rag.search_jev(user_msg, 2, None))
+            Some(self.rag.search_jev_with_threshold(user_msg, 2, None, umm_plan.jev_min_confidence))
         } else {
             None
         };
@@ -202,7 +228,7 @@ impl AgentEngine {
         }
         let nodes = self.esp32.list_nodes();
         let mut sys_prompt = build_routed_system_prompt(
-            route.route == RouteKind::Direct,
+            route.route == RouteKind::Direct || (umm_plan.compact_prompt && route.route != RouteKind::Complex),
             route.use_thinking,
             self.allow_online,
             &self.memory.facts,
@@ -226,7 +252,7 @@ impl AgentEngine {
             ("role", JsonValue::String("system".into())),
             ("content", JsonValue::String(sys_prompt)),
         ])];
-        for (role, content) in self.memory.get_recent_turns(session_id, self.context_budget_tokens / 2) {
+        for (role, content) in self.memory.get_recent_turns(session_id, umm_plan.effective_budget_tokens / 2) {
             messages.push(json_obj([
                 ("role", JsonValue::String(role.into())),
                 ("content", JsonValue::String(content.into())),
@@ -313,8 +339,9 @@ impl AgentEngine {
         if self.rag.path.is_some() {
             self.memory.add_turn(session_id, "user", user_msg);
             self.memory.add_turn(session_id, "assistant", &final_str);
-            self.memory.maybe_summarize(session_id, 2600, 4);
+            self.memory.maybe_summarize(session_id, umm_plan.effective_budget_tokens, 4);
         }
+        self.umm.reclaim_after_task(session_id, &mut self.backend, &mut self.model_name, &mut self.rag, &mut self.memory);
 
         let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
         let approx_toks = (final_str.len().max(4) / 4) as f64;
@@ -328,6 +355,9 @@ impl AgentEngine {
             latency_ms: elapsed_ms,
             ttft_ms: first_token_ms.unwrap_or(elapsed_ms),
             tokens_per_sec: tps,
+            umm_pressure: umm_plan.pressure.as_str().into(),
+            umm_pruned: umm_plan.pruned_now,
+            umm_unpruned: umm_plan.unpruned_now,
         }
     }
 
@@ -337,6 +367,8 @@ impl AgentEngine {
     {
         match self.backend {
             BackendKind::Ollama => {
+                #[cfg(feature = "backend-ollama")]
+                {
                 let body = json_obj([
                     ("model", JsonValue::String(self.model_name.clone())),
                     ("messages", JsonValue::Array(messages.to_vec())),
@@ -383,8 +415,16 @@ impl AgentEngine {
                     }
                 }
                 (json_obj([("final", JsonValue::String("Ollama backend unavailable (ensure `ollama serve` is running).".into()))]).to_json_string(), None)
+                }
+                #[cfg(not(feature = "backend-ollama"))]
+                {
+                    let _ = (messages, think_on, on_tok);
+                    (json_obj([("final", JsonValue::String("Ollama backend is disabled in this compile profile.".into()))]).to_json_string(), None)
+                }
             }
             BackendKind::LlamaServer => {
+                #[cfg(feature = "backend-llamaserver")]
+                {
                 let body = json_obj([
                     ("model", JsonValue::String(self.model_name.clone())),
                     ("messages", JsonValue::Array(messages.to_vec())),
@@ -420,6 +460,12 @@ impl AgentEngine {
                     }
                 }
                 (json_obj([("final", JsonValue::String("llama-server backend unavailable (start `llama-server --port 8080`).".into()))]).to_json_string(), None)
+                }
+                #[cfg(not(feature = "backend-llamaserver"))]
+                {
+                    let _ = (messages, think_on, on_tok);
+                    (json_obj([("final", JsonValue::String("llama-server backend is disabled in this compile profile.".into()))]).to_json_string(), None)
+                }
             }
             BackendKind::Mock => {
                 let raw = mock_decide(user_msg, prior_steps);
@@ -768,6 +814,12 @@ impl AgentEngine {
     }
 
     fn execute_tool(&mut self, name: &str, args: &JsonValue, confirm: Option<&mut ConfirmationFn>) -> JsonValue {
+        if let Err(reason) = validate_tool_call(name, args) {
+            return json_obj([
+                ("error", JsonValue::String(reason)),
+                ("safety_blocked", JsonValue::Bool(true)),
+            ]);
+        }
         match name {
             "calculator" => {
                 let expr = args.get("expression").and_then(|v| v.as_str()).unwrap_or("");

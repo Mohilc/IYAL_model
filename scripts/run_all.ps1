@@ -1,15 +1,18 @@
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 
-Write-Host "`n[1/9] Running Rust unit & integration tests..."
+Write-Host "`n[1/9] Running Rust unit & integration tests (all profiles)..."
 cargo test --manifest-path rust\Cargo.toml
+cargo test --manifest-path rust\Cargo.toml --no-default-features --features profile-iot
+cargo test --manifest-path rust\Cargo.toml --no-default-features --features profile-mobile
 
 Write-Host "`n[2/9] Building release binary (iyal-rs.exe)..."
 cargo build --release --manifest-path rust\Cargo.toml
 $iyal = ".\rust\target\release\iyal-rs.exe"
 
-Write-Host "`n[3/9] Hardware tier & model auto-selection..."
+Write-Host "`n[3/9] Hardware tier, adaptive deploy plan & model auto-selection..."
 & $iyal hardware
+& $iyal deploy --target iot --arch aarch64
 
 Write-Host "`n[4/9] Device setup commands..."
 & $iyal setup

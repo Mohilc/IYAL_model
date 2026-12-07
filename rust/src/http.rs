@@ -1,16 +1,8 @@
 //! Pure-Rust HTTP/1.1 client and multi-threaded HTTP/SSE Web UI server with interactive confirm.
 
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
-use std::path::Path;
-use std::process::Command;
-use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use crate::agent::{run_benchmark, AgentEngine, BackendKind};
-use crate::hardware::list_model_catalog;
-use crate::json::{json_obj, parse_json, JsonValue};
+use std::net::{IpAddr, TcpStream};
+use std::time::Duration;
 
 pub fn is_local_lan_host(host: &str) -> bool {
     let h = host.trim().to_lowercase();
@@ -39,6 +31,7 @@ pub fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
     Ok((host, port, path.to_string()))
 }
 
+#[allow(dead_code)]
 pub fn http_get_quick(url: &str, timeout_ms: u64) -> Option<(u16, String)> {
     let (host, port, path) = parse_http_url(url).ok()?;
     let addr: std::net::SocketAddr = format!("{host}:{port}").parse().ok()?;
@@ -54,6 +47,7 @@ pub fn http_get_quick(url: &str, timeout_ms: u64) -> Option<(u16, String)> {
     Some((status, body.to_string()))
 }
 
+#[allow(dead_code)]
 pub fn http_post_json(
     url: &str,
     headers: &[(&str, &str)],
@@ -91,6 +85,7 @@ pub fn http_post_json(
 }
 
 /// Stream HTTP lines from Ollama or OpenAI/llama-server chunked/SSE responses for zero-lag TTFT.
+#[allow(dead_code)]
 pub fn http_post_stream<F>(
     url: &str,
     body: &str,
@@ -184,6 +179,21 @@ where
     }
     Ok(status)
 }
+
+#[cfg(feature = "http-ui")]
+mod ui_server {
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::Command;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::agent::{run_benchmark, AgentEngine, BackendKind};
+use crate::hardware::list_model_catalog;
+use crate::http::{http_get_quick, http_post_stream};
+use crate::json::{json_obj, parse_json, JsonValue};
 
 #[derive(Default)]
 pub struct ConfirmationBroker {
@@ -356,6 +366,8 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                 ("n_ctx", JsonValue::Number(eng.recommendation.n_ctx as f64)),
             ])),
             ("rag_chunks", JsonValue::Number(eng.rag.chunks.len() as f64)),
+            ("umm", eng.umm.status_json(&eng.rag)),
+            ("build_profile", JsonValue::String(crate::build_profile_name().into())),
             ("memory_facts", JsonValue::Object(eng.memory.facts.iter().map(|(k, v)| (k.clone(), JsonValue::String(v.clone()))).collect())),
             ("esp32_room1", eng.esp32.room_status_json("room1")),
         ]);
@@ -926,3 +938,7 @@ fn write_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u
     let _ = stream.write_all(hdr.as_bytes());
     let _ = stream.write_all(body);
 }
+}
+
+#[cfg(feature = "http-ui")]
+pub use ui_server::*;

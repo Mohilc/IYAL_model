@@ -84,7 +84,7 @@ extern "system" {
 }
 
 #[cfg(windows)]
-fn probe_ram_bytes() -> (u64, u64) {
+pub fn probe_ram_bytes() -> (u64, u64) {
     let mut mem = MemoryStatusEx {
         dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
         dw_memory_load: 0,
@@ -105,7 +105,7 @@ fn probe_ram_bytes() -> (u64, u64) {
 }
 
 #[cfg(not(windows))]
-fn probe_ram_bytes() -> (u64, u64) {
+pub fn probe_ram_bytes() -> (u64, u64) {
     if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
         let mut total_kb = 0u64;
         let mut avail_kb = 0u64;
