@@ -130,6 +130,11 @@ impl AlignmentPipeline {
         if parsed.repaired || (parsed.tool.is_none() && parsed.final_text.is_none()) {
             return Err("chosen_json must be plain text or strictly valid {\"tool\":...,\"args\":{...}} / {\"final\":\"...\"} JSON".into());
         }
+        let safety_audit = crate::safety::audit_training_sample(prompt, &normalized_chosen);
+        if !safety_audit.safe {
+            let f = &safety_audit.findings[0];
+            return Err(format!("Feedback rejected by alignment safety policy [{}]: {}", f.rule, f.detail));
+        }
         let normalized_rejected = match rejected_json.map(str::trim).filter(|s| !s.is_empty()) {
             None => String::new(),
             Some(r) if r.starts_with('{') => r.to_string(),

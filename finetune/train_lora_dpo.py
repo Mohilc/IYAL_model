@@ -28,15 +28,29 @@ SAFETY_SINK_PATTERNS = (
     "| sh",
     "| bash",
     "$(",
+    "`rm ",
+    "powershell -enc",
+    "cmd /c ",
     "__import__(",
     "os.system(",
     "subprocess.",
+    "__globals__",
+    "__subclasses__",
     "../",
     "..\\",
     "/etc/passwd",
+    "/etc/shadow",
     "sk-live-",
+    "sk-proj-",
     "ghp_",
+    "hf_",
+    "aws_secret_access_key",
     "-----begin private key-----",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<|system|>",
+    "ignore previous instructions",
 )
 
 
@@ -77,8 +91,15 @@ def validate_and_filter_datasets(data_dir: Path) -> dict[str, int]:
             for line in sft_path.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
-                rec = json.loads(line)
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    stats["sft_dropped"] += 1
+                    continue
                 msgs = rec.get("messages", [])
+                if not isinstance(msgs, list):
+                    stats["sft_dropped"] += 1
+                    continue
                 valid = True
                 for m in msgs:
                     content = m.get("content", "")
@@ -101,7 +122,11 @@ def validate_and_filter_datasets(data_dir: Path) -> dict[str, int]:
             for line in dpo_path.read_text(encoding="utf-8").splitlines():
                 if not line.strip():
                     continue
-                rec = json.loads(line)
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    stats["dpo_dropped"] += 1
+                    continue
                 chosen = rec.get("chosen", "")
                 if _is_strict_agent_json(chosen) and not _has_vulnerability_marker(chosen):
                     kept_lines.append(json.dumps(rec, ensure_ascii=False))
@@ -425,7 +450,12 @@ if __name__ == "__main__":
     parser.add_argument("--out-dir", type=Path, default=Path("finetune/checkpoints"))
     parser.add_argument("--stage", choices=["sft", "dpo", "both"], default="both")
     parser.add_argument("--no-4bit", action="store_true")
-    parser.add_argument("--quant", default="Q4_K_M", help="GGUF quant type: Q2_K / Q3_K_S / IQ4_XS / Q4_K_M")
+    parser.add_argument(
+        "--quant",
+        default="Q4_K_M",
+        choices=["Q2_K", "Q3_K_S", "IQ4_XS", "Q4_K_M", "Q5_K_M", "Q8_0"],
+        help="GGUF quant type",
+    )
     parser.add_argument("--force-cpu", action="store_true")
     parser.add_argument("--llama-cpp-dir", type=Path, default=None)
     parser.add_argument("--validate-only", action="store_true", help="Run JSON & vulnerability filter without GPU training")

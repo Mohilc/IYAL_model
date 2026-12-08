@@ -5,7 +5,7 @@ use std::net::{IpAddr, TcpStream};
 use std::time::Duration;
 
 pub fn is_local_lan_host(host: &str) -> bool {
-    let h = host.trim().to_lowercase();
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_lowercase();
     if h == "localhost" || h == "127.0.0.1" || h == "::1" || h.ends_with(".local") {
         return true;
     }
@@ -19,15 +19,25 @@ pub fn is_local_lan_host(host: &str) -> bool {
 }
 
 pub fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
-    let rest = url.strip_prefix("http://").ok_or("Only local http:// URLs are supported")?;
+    let u = url.trim();
+    if u.chars().any(|c| matches!(c, '\r' | '\n' | '\0' | ' ' | '\t')) {
+        return Err("URL contains invalid control or whitespace characters".into());
+    }
+    let rest = u.strip_prefix("http://").ok_or("Only local http:// URLs are supported")?;
     let (host_port, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
+    if host_port.is_empty() || host_port.contains('@') {
+        return Err("Invalid or credentialed URL host authority".into());
+    }
     let (host, port) = match host_port.rsplit_once(':') {
         Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| "Bad port")?),
         None => (host_port.to_string(), 80u16),
     };
+    if host.trim().is_empty() {
+        return Err("Empty HTTP host".into());
+    }
     Ok((host, port, path.to_string()))
 }
 
@@ -40,8 +50,9 @@ pub fn http_get_quick(url: &str, timeout_ms: u64) -> Option<(u16, String)> {
     let _ = stream.set_write_timeout(Some(Duration::from_millis(timeout_ms)));
     let req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).ok()?;
+    let mut raw_bytes = Vec::new();
+    stream.take(4 * 1024 * 1024).read_to_end(&mut raw_bytes).ok()?;
+    let raw = String::from_utf8_lossy(&raw_bytes);
     let (head, body) = raw.split_once("\r\n\r\n")?;
     let status = head.lines().next()?.split_whitespace().nth(1)?.parse::<u16>().ok()?;
     Some((status, body.to_string()))
@@ -66,14 +77,23 @@ pub fn http_post_json(
         body.len()
     );
     for (k, v) in headers {
+        if k.chars().any(|c| matches!(c, '\r' | '\n' | '\0' | ':'))
+            || v.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+        {
+            return Err("HTTP header contains invalid control characters".into());
+        }
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
     stream.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
 
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).map_err(|e| e.to_string())?;
+    let mut raw_bytes = Vec::new();
+    stream
+        .take(8 * 1024 * 1024)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| e.to_string())?;
+    let raw = String::from_utf8_lossy(&raw_bytes);
     let (head, resp_body) = raw.split_once("\r\n\r\n").ok_or("Malformed HTTP response")?;
     let status = head
         .lines()
@@ -198,7 +218,7 @@ use crate::hardware::list_model_catalog;
 use crate::http::{http_get_quick, http_post_stream};
 use crate::json::{json_obj, parse_json, JsonValue};
 #[cfg(feature = "backend-native")]
-use crate::model::{discovery::discover_all_models, gguf::parse_gguf, inspect_path_record, ModelRegistry};
+use crate::model::{audit_model_security, discovery::discover_all_models, gguf::parse_gguf, inspect_path_record, ModelRegistry};
 use crate::retrieval::LocalHttpFeedRetriever;
 use crate::router::HybridRouter;
 use crate::tensor::CpuFeatures;
@@ -300,14 +320,17 @@ fn open_url_in_browser(url: &str) {
 }
 
 pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
+    const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
     let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
     });
 
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line).is_err() {
+    if reader.read_line(&mut req_line).is_err() || req_line.len() > 4096 {
         return;
     }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
@@ -317,14 +340,43 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     let (method, path) = (parts[0], parts[1]);
 
     let mut content_len: usize = 0;
+    let mut origin_hdr: Option<String> = None;
+    let mut header_count = 0usize;
     loop {
         let mut hline = String::new();
         if reader.read_line(&mut hline).is_err() || hline.trim().is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > 64 || hline.len() > 8192 {
+            write_http(&mut stream, 400, "application/json", b"{\"error\":\"headers_too_large\"}");
+            return;
+        }
         if let Some((k, v)) = hline.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
+                content_len = match v.trim().parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        write_http(&mut stream, 400, "application/json", b"{\"error\":\"invalid_content_length\"}");
+                        return;
+                    }
+                };
+            } else if k.trim().eq_ignore_ascii_case("origin") {
+                origin_hdr = Some(v.trim().to_string());
+            }
+        }
+    }
+
+    if content_len > MAX_HTTP_BODY_BYTES {
+        write_http(&mut stream, 413, "application/json", b"{\"error\":\"payload_too_large\"}");
+        return;
+    }
+
+    if method == "POST" {
+        if let Some(ref orig) = origin_hdr {
+            if !is_trusted_origin(orig) {
+                write_http(&mut stream, 403, "application/json", b"{\"error\":\"forbidden_cross_origin\"}");
+                return;
             }
         }
     }
@@ -405,7 +457,15 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             eng.model_name = m.trim().to_string();
         }
         if let Some(ep) = req_json.get("endpoint").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-            eng.endpoint_url = ep.trim().to_string();
+            match crate::http::parse_http_url(ep.trim()) {
+                Ok((host, _, _)) if crate::http::is_local_lan_host(&host) => {
+                    eng.endpoint_url = ep.trim().to_string();
+                }
+                _ => {
+                    write_http(&mut stream, 400, "application/json", b"{\"error\":\"invalid_or_non_lan_endpoint\"}");
+                    return;
+                }
+            }
         }
         if let Some(tm) = req_json.get("thinking_mode").and_then(|v| v.as_str()) {
             eng.thinking_mode = tm.to_string();
@@ -585,6 +645,10 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     if method == "POST" && path == "/api/rag/ingest" {
         let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
         let src = req_json.get("source").and_then(|v| v.as_str()).unwrap_or("notes/web.md");
+        if src.contains("..") || src.contains('\0') || src.starts_with('/') || src.starts_with('\\') {
+            write_http(&mut stream, 400, "application/json", b"{\"error\":\"invalid_rag_source_path\"}");
+            return;
+        }
         let content = req_json.get("content").and_then(|v| v.as_str()).unwrap_or("");
         let chunks = state.engine.lock().unwrap().rag.ingest_text(src, content);
         let resp = json_obj([("status", JsonValue::String("ok".into())), ("chunks_added", JsonValue::Number(chunks as f64))]);
@@ -746,8 +810,7 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         let mut eng = state.engine.lock().unwrap();
         let target_backend = parse_backend_kind(backend_str, BackendKind::Ollama);
         let valid_native_path = target_backend == BackendKind::Native
-            && !model.is_empty()
-            && !model.contains('\0')
+            && is_safe_model_path_str(model, &["gguf", "iyal"])
             && Path::new(model).is_file();
         if !valid_native_path && !is_valid_model_tag(model) {
             write_http(&mut stream, 400, "application/json", b"{\"error\":\"invalid_model_tag\"}");
@@ -903,6 +966,20 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     if method == "POST" && path == "/api/native/import" {
         let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
         let raw_path = req_json.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !is_safe_model_path_str(raw_path, &["gguf", "iyal"]) {
+            write_http(&mut stream, 400, "application/json", b"{\"error\":\"unsafe_or_invalid_model_path\"}");
+            return;
+        }
+        if let Ok(audit) = audit_model_security(Path::new(raw_path)) {
+            if audit.get("status").and_then(|v| v.as_str()) != Some("clean") {
+                let err = json_obj([
+                    ("error", JsonValue::String("model_security_scan_blocked".into())),
+                    ("scan", audit),
+                ]);
+                write_http(&mut stream, 400, "application/json", err.to_json_string().as_bytes());
+                return;
+            }
+        }
         let data_dir = {
             let eng = state.engine.lock().unwrap();
             eng.data_dir.clone().unwrap_or_else(|| PathBuf::from(".edge_ai"))
@@ -924,9 +1001,31 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     }
 
     #[cfg(feature = "backend-native")]
+    if method == "POST" && path == "/api/native/scan" {
+        let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
+        let raw_path = req_json.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !is_safe_model_path_str(raw_path, &["gguf", "iyal"]) {
+            write_http(&mut stream, 400, "application/json", b"{\"error\":\"unsafe_or_invalid_model_path\"}");
+            return;
+        }
+        match audit_model_security(Path::new(raw_path)) {
+            Ok(rep) => write_http(&mut stream, 200, "application/json", rep.to_json_string().as_bytes()),
+            Err(e) => {
+                let err = json_obj([("error", JsonValue::String(e))]);
+                write_http(&mut stream, 400, "application/json", err.to_json_string().as_bytes());
+            }
+        }
+        return;
+    }
+
+    #[cfg(feature = "backend-native")]
     if method == "POST" && path == "/api/native/optimize" {
         let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
         let raw_path = req_json.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !is_safe_model_path_str(raw_path, &["gguf"]) {
+            write_http(&mut stream, 400, "application/json", b"{\"error\":\"unsafe_or_invalid_model_path\"}");
+            return;
+        }
         match parse_gguf(Path::new(raw_path), false) {
             Ok(g) => {
                 let prof = auto_optimize_hardware(&g);
@@ -964,18 +1063,30 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     if method == "POST" && path == "/api/native/convert" {
         let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
         let raw_path = req_json.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
+        if !is_safe_model_path_str(raw_path, &["gguf"]) {
+            write_http(&mut stream, 400, "application/json", b"{\"error\":\"unsafe_or_invalid_model_path\"}");
+            return;
+        }
         let profile = if req_json.get("profile").and_then(|v| v.as_str()) == Some("portable") {
             IyalProfile::Portable
         } else {
             IyalProfile::Optimized
         };
         let src_p = Path::new(raw_path);
-        let out_p = req_json
+        let out_p = match req_json
             .get("output")
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| src_p.with_extension("iyal"));
+        {
+            Some(out_raw) => {
+                if !is_safe_model_path_str(out_raw.trim(), &["iyal"]) {
+                    write_http(&mut stream, 400, "application/json", b"{\"error\":\"unsafe_output_model_path\"}");
+                    return;
+                }
+                PathBuf::from(out_raw.trim())
+            }
+            None => src_p.with_extension("iyal"),
+        };
         let data_dir = {
             let eng = state.engine.lock().unwrap();
             eng.data_dir.clone().unwrap_or_else(|| PathBuf::from(".edge_ai"))
@@ -1051,8 +1162,16 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             eng.set_local_confidence_threshold(th);
         }
         if let Some(url) = req_json.get("feed_url").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
-            let label = req_json.get("label").and_then(|v| v.as_str()).unwrap_or("custom_feed");
-            eng.register_retriever(Box::new(LocalHttpFeedRetriever::new(label, url)));
+            match crate::http::parse_http_url(url) {
+                Ok((host, _, _)) if crate::http::is_local_lan_host(&host) => {
+                    let label = req_json.get("label").and_then(|v| v.as_str()).unwrap_or("custom_feed");
+                    eng.register_retriever(Box::new(LocalHttpFeedRetriever::new(label, url)));
+                }
+                _ => {
+                    write_http(&mut stream, 400, "application/json", b"{\"error\":\"invalid_or_non_lan_feed_url\"}");
+                    return;
+                }
+            }
         }
         let ok = json_obj([
             ("status", JsonValue::String("ok".into())),
@@ -1085,6 +1204,36 @@ fn parse_backend_kind(s: &str, default: BackendKind) -> BackendKind {
         "llama_server" | "llamacpp" => BackendKind::LlamaServer,
         _ => default,
     }
+}
+
+fn is_safe_model_path_str(raw: &str, allowed_exts: &[&str]) -> bool {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 512 || s.contains('\0') {
+        return false;
+    }
+    let p = Path::new(s);
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    allowed_exts.iter().any(|&a| a == ext)
+}
+
+fn is_trusted_origin(origin: &str) -> bool {
+    let stripped = origin
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| origin.trim().strip_prefix("https://"));
+    let Some(rest) = stripped else { return false };
+    let host_port = rest.split('/').next().unwrap_or("");
+    if host_port.is_empty() || host_port.contains('@') {
+        return false;
+    }
+    let host = host_port
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(host_port);
+    crate::http::is_local_lan_host(host)
 }
 
 fn is_valid_model_tag(tag: &str) -> bool {
@@ -1172,11 +1321,13 @@ fn write_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         _ => "Error",
     };
     let hdr = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: default-src 'self' 'unsafe-inline'\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(hdr.as_bytes());

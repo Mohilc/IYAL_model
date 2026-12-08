@@ -36,7 +36,9 @@ impl MemoryStore {
                 if let Some(obj) = v.get("facts").and_then(|x| x.as_object()) {
                     for (k, val) in obj {
                         if let Some(s) = val.as_str() {
-                            store.facts.insert(k.clone(), s.to_string());
+                            if Self::is_sensitive_secret(k, s).is_none() {
+                                store.facts.insert(k.clone(), s.to_string());
+                            }
                         }
                     }
                 }
@@ -123,10 +125,17 @@ impl MemoryStore {
         if (v_low.starts_with("sk-") && v_trim.len() >= 12)
             || v_trim.starts_with("ghp_")
             || v_trim.starts_with("github_pat_")
+            || v_trim.starts_with("hf_")
             || v_trim.starts_with("AIza")
             || v_trim.starts_with("AKIA")
             || v_trim.starts_with("xoxb-")
+            || v_trim.starts_with("xoxp-")
+            || (v_trim.starts_with("eyJ") && v_trim.len() >= 24 && v_trim.contains('.'))
             || v_low.contains("-----begin ")
+            || v_low.starts_with("postgres://")
+            || v_low.starts_with("postgresql://")
+            || v_low.starts_with("mysql://")
+            || v_low.starts_with("mongodb+srv://")
         {
             return Some("credential or token pattern");
         }
@@ -134,6 +143,12 @@ impl MemoryStore {
     }
 
     pub fn save_fact(&mut self, key: &str, value: &str) -> Result<(), String> {
+        if key.contains("..") || key.contains('\0') || value.contains('\0') {
+            return Err("Invalid control or traversal characters in memory fact.".into());
+        }
+        if value.len() > 2048 {
+            return Err("Memory fact value exceeds 2048-byte limit.".into());
+        }
         if let Some(reason) = Self::is_sensitive_secret(key, value) {
             return Err(format!(
                 "Refusing to store sensitive credential ({reason}) in plaintext memory."

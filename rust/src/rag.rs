@@ -512,8 +512,20 @@ impl LocalRagStore {
     }
 
     pub fn ingest_path(&mut self, path: &Path) -> usize {
+        self.ingest_path_depth(path, 0)
+    }
+
+    fn ingest_path_depth(&mut self, path: &Path, depth: usize) -> usize {
+        const MAX_INGEST_DEPTH: usize = 8;
+        const MAX_INGEST_FILE_BYTES: u64 = 16 * 1024 * 1024;
+        if depth > MAX_INGEST_DEPTH {
+            return 0;
+        }
         let mut total = 0;
         if path.is_file() {
+            if path.metadata().map(|m| m.len()).unwrap_or(0) > MAX_INGEST_FILE_BYTES {
+                return 0;
+            }
             let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
             if ["txt", "md", "markdown", "json", "csv", "py", "rs", "ino"].contains(&ext.as_str()) {
                 if let Ok(txt) = std::fs::read_to_string(path) {
@@ -523,7 +535,11 @@ impl LocalRagStore {
         } else if path.is_dir() {
             if let Ok(entries) = std::fs::read_dir(path) {
                 for ent in entries.flatten() {
-                    total += self.ingest_path(&ent.path());
+                    let p = ent.path();
+                    if std::fs::symlink_metadata(&p).map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+                        continue;
+                    }
+                    total += self.ingest_path_depth(&p, depth + 1);
                 }
             }
         }

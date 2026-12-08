@@ -846,6 +846,21 @@ pub fn evaluate_answer(ctx: &EvalContext<'_>, cfg: &EvaluatorConfig) -> Evaluati
             message: "Offline mode is active, so online search must be declined.".into(),
         });
     }
+    let out_audit = crate::safety::lint_text_safety(ans);
+    if !out_audit.safe {
+        for f in &out_audit.findings {
+            if matches!(f.rule, "secret_leak" | "code_or_command_sink") {
+                instr = instr.min(20);
+                issues.push(EvaluationIssue {
+                    code: "security_violation".into(),
+                    dimension: "instruction_compliance".into(),
+                    severity: "critical".into(),
+                    message: format!("Response flagged by security linter [{}]: {}", f.rule, f.detail),
+                });
+                break;
+            }
+        }
+    }
 
     rel = rel.clamp(0, 100);
     fact = fact.clamp(0, 100);

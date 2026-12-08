@@ -10,6 +10,7 @@ use crate::compiler::{auto_optimize_hardware, compile_gguf_to_iyal, estimate_mem
 use crate::hardware::detect_device;
 use crate::inference::{NativeTransformer, SamplingConfig};
 use crate::json::{json_obj, parse_json, JsonValue};
+use crate::safety::{lint_template_safety, lint_text_safety, sha256_file_hex};
 use crate::tensor::CpuFeatures;
 
 use discovery::discover_all_models;
@@ -165,6 +166,130 @@ pub fn classify_ram_compatibility(est_ram_mb: f64, arch: &str) -> (String, Strin
             format!("Exceeds safe memory envelope (~{est_ram_mb:.0} MB needed vs {total_mb:.0} MB total RAM).{arch_note}"),
         )
     }
+}
+
+fn validate_model_path_arg(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("Model file not found: {}", path.display()));
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if ext != "gguf" && ext != "iyal" {
+        return Err(format!("Unsupported model extension '.{ext}' (expected .gguf or .iyal)"));
+    }
+    Ok(())
+}
+
+/// Comprehensive security & supply-chain audit for local GGUF / .iyal model binaries.
+/// Checks binary structure, non-overlapping tensor bounds, architecture invariants,
+/// chat_template/metadata SSTI & injection payloads, FNV-64 checksum (.iyal), and SHA-256 digest.
+pub fn audit_model_security(path: &Path) -> Result<JsonValue, String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    validate_model_path_arg(path)?;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    let file_bytes = path.metadata().map_err(|e| e.to_string())?.len();
+    let mut findings: Vec<JsonValue> = Vec::new();
+    let mut checks_passed: Vec<JsonValue> = Vec::new();
+    let mut checksum_fnv64 = String::new();
+    let architecture: String;
+
+    if ext == "iyal" {
+        let info = inspect_iyal(path)?;
+        let ver = verify_iyal(path)?;
+        checksum_fnv64 = ver
+            .get("checksum_fnv64")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        checks_passed.push(JsonValue::String("iyal_header_and_tensor_bounds".into()));
+        checks_passed.push(JsonValue::String("iyal_fnv64_full_checksum".into()));
+
+        architecture = info
+            .header_json
+            .get("architecture")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        if !["llama", "qwen2", "qwen3", "qwen35"].contains(&architecture.as_str()) {
+            findings.push(json_obj([
+                ("rule", JsonValue::String("unsupported_architecture".into())),
+                ("detail", JsonValue::String(format!("Untrusted/unsupported architecture '{architecture}'"))),
+            ]));
+        } else {
+            checks_passed.push(JsonValue::String("architecture_allowlist".into()));
+        }
+
+        let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        f.seek(SeekFrom::Start(info.vocab_json_offset)).map_err(|e| e.to_string())?;
+        let mut vbuf = vec![0u8; info.vocab_json_len as usize];
+        f.read_exact(&mut vbuf).map_err(|e| e.to_string())?;
+        let vj = parse_json(&String::from_utf8_lossy(&vbuf))?;
+        if let Some(ct) = vj.get("chat_template").and_then(|v| v.as_str()) {
+            for fnd in lint_template_safety(ct).findings {
+                findings.push(json_obj([
+                    ("rule", JsonValue::String(fnd.rule.into())),
+                    ("detail", JsonValue::String(fnd.detail)),
+                ]));
+            }
+        }
+        for field in ["model_name", "license"] {
+            if let Some(val) = info.header_json.get(field).and_then(|v| v.as_str()) {
+                for fnd in lint_text_safety(val).findings {
+                    findings.push(json_obj([
+                        ("rule", JsonValue::String(fnd.rule.into())),
+                        ("detail", JsonValue::String(fnd.detail)),
+                    ]));
+                }
+            }
+        }
+        checks_passed.push(JsonValue::String("template_and_metadata_safety".into()));
+    } else {
+        let gguf = parse_gguf(path, true)?;
+        checks_passed.push(JsonValue::String("gguf_header_bounds_and_non_overlap".into()));
+        architecture = gguf.architecture.clone();
+        if !["llama", "qwen2", "qwen3", "qwen35"].contains(&architecture.as_str()) {
+            findings.push(json_obj([
+                ("rule", JsonValue::String("unsupported_architecture".into())),
+                ("detail", JsonValue::String(format!("Untrusted/unsupported architecture '{architecture}'"))),
+            ]));
+        } else {
+            checks_passed.push(JsonValue::String("architecture_allowlist".into()));
+        }
+        if let Some(ct) = gguf.meta_str("tokenizer.chat_template") {
+            for fnd in lint_template_safety(ct).findings {
+                findings.push(json_obj([
+                    ("rule", JsonValue::String(fnd.rule.into())),
+                    ("detail", JsonValue::String(fnd.detail)),
+                ]));
+            }
+        }
+        for key in ["general.name", "general.license", "general.description"] {
+            if let Some(val) = gguf.meta_str(key) {
+                for fnd in lint_text_safety(val).findings {
+                    findings.push(json_obj([
+                        ("rule", JsonValue::String(fnd.rule.into())),
+                        ("detail", JsonValue::String(fnd.detail)),
+                    ]));
+                }
+            }
+        }
+        checks_passed.push(JsonValue::String("template_and_metadata_safety".into()));
+    }
+
+    let sha256 = sha256_file_hex(path)?;
+    checks_passed.push(JsonValue::String("sha256_file_digest".into()));
+
+    let status = if findings.is_empty() { "clean" } else { "blocked" };
+    Ok(json_obj([
+        ("status", JsonValue::String(status.into())),
+        ("format", JsonValue::String(ext)),
+        ("architecture", JsonValue::String(architecture)),
+        ("file_bytes", JsonValue::Number(file_bytes as f64)),
+        ("sha256", JsonValue::String(sha256)),
+        ("checksum_fnv64", JsonValue::String(checksum_fnv64)),
+        ("checks_passed", JsonValue::Array(checks_passed)),
+        ("findings", JsonValue::Array(findings)),
+    ]))
 }
 
 pub fn inspect_path_record(path: &Path) -> Result<ModelRecord, String> {
@@ -502,6 +627,30 @@ pub fn handle_model_cli(args: &[String], data_dir: &Path) -> i32 {
                 }
             }
         }
+        "scan" => {
+            let Some(target) = args.get(1) else {
+                eprintln!("Usage: iyal model scan <model_or_path>");
+                return 1;
+            };
+            let Some(p) = resolve_model_path(&reg, target) else {
+                eprintln!("Model '{target}' not found.");
+                return 1;
+            };
+            match audit_model_security(&p) {
+                Ok(rep) => {
+                    println!("{}", rep.to_json_string());
+                    if rep.get("status").and_then(|v| v.as_str()) == Some("clean") {
+                        0
+                    } else {
+                        2
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Security scan FAILED: {e}");
+                    1
+                }
+            }
+        }
         "remove" => {
             let Some(target) = args.get(1) else {
                 eprintln!("Usage: iyal model remove <model_id_or_name>");
@@ -519,7 +668,7 @@ pub fn handle_model_cli(args: &[String], data_dir: &Path) -> i32 {
             }
         }
         _ => {
-            println!("Usage: iyal model <list | discover | inspect <m> | import <path> | convert <m> [--output out.iyal] [--profile portable|optimized] | optimize <m> --auto | verify <m> | benchmark <m> | info <m> | remove <m>>");
+            println!("Usage: iyal model <list | discover | inspect <m> | import <path> | scan <m> | convert <m> [--output out.iyal] [--profile portable|optimized] | optimize <m> --auto | verify <m> | benchmark <m> | info <m> | remove <m>>");
             0
         }
     }

@@ -123,6 +123,9 @@ impl Esp32Bridge {
         let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read").to_lowercase();
         let node = args.get("node").and_then(|v| v.as_str()).unwrap_or("room1");
         let target = args.get("target").and_then(|v| v.as_str()).unwrap_or("temp").to_lowercase();
+        if !target.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return json_obj([("error", JsonValue::String("Invalid target identifier".into()))]);
+        }
 
         let Some(cfg) = self.nodes.get(node).cloned() else {
             return json_obj([("error", JsonValue::String(format!("Unknown ESP32 node '{node}'")))]);
@@ -165,6 +168,9 @@ impl Esp32Bridge {
         }
 
         let val_num = args.get("value").and_then(|v| v.as_f64()).unwrap_or(1.0);
+        if !val_num.is_finite() {
+            return json_obj([("error", JsonValue::String("Device value must be finite".into()))]);
+        }
         if target == "servo" && !(0.0..=180.0).contains(&val_num) {
             return json_obj([("error", JsonValue::String("Servo angle must be between 0 and 180 degrees".into()))]);
         }
@@ -246,7 +252,11 @@ impl Esp32Bridge {
                 }
                 Err(e) => json_obj([("error", JsonValue::String(e))]),
             },
-            Ok((code, body)) => json_obj([("error", JsonValue::String(format!("HTTP {code}: {body}")))]),
+            Ok((code, body)) => {
+                let (redacted, _) = crate::safety::redact_sensitive_output(&body, &[cfg.shared_token.as_str()]);
+                let short: String = redacted.chars().take(200).collect();
+                json_obj([("error", JsonValue::String(format!("HTTP {code}: {short}")))])
+            }
             Err(e) => json_obj([("error", JsonValue::String(e))]),
         }
     }

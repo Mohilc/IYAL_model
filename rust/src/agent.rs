@@ -21,7 +21,7 @@ use crate::prompts::build_routed_system_prompt;
 use crate::rag::{JevDecision, LocalRagStore};
 use crate::retrieval::{format_context_block, ConfidenceGatedRetriever, ExternalRetriever};
 use crate::router::{HybridRouter, RouteDecision, RouteKind};
-use crate::safety::validate_tool_call;
+use crate::safety::{detect_prompt_attack, redact_sensitive_output, sanitize_prompt_fragment, validate_tool_call};
 #[cfg(feature = "backend-llamaserver")]
 use crate::schema::AGENT_GBNF_GRAMMAR;
 use crate::schema::parse_agent_turn;
@@ -196,7 +196,8 @@ impl AgentEngine {
 
     pub fn set_online(&mut self, enabled: bool) {
         self.allow_online = enabled;
-        self.esp32.lan_only = !enabled;
+        // Preserve ESP32 LAN isolation even when web search is enabled so HTTP device tokens never leave the LAN.
+        self.esp32.lan_only = true;
     }
 
     pub fn run(&mut self, user_msg: &str) -> AgentResult {
@@ -236,6 +237,51 @@ impl AgentEngine {
             &mut self.rag,
             &mut self.memory,
         );
+
+        if let Some(finding) = detect_prompt_attack(user_msg) {
+            let blocked_msg = format!("Blocked by input security policy [{}]: {}", finding.rule, finding.detail);
+            first_token_ms = Some((t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0);
+            if let Some(cb) = on_token.as_deref_mut() {
+                cb(&blocked_msg);
+            }
+            self.umm.reclaim_after_task(session_id, &mut self.backend, &mut self.model_name, &mut self.rag, &mut self.memory);
+            let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+            let eval_rep = if self.evaluator_config.enabled {
+                let mut r = evaluate_answer(
+                    &EvalContext {
+                        user_query: user_msg,
+                        candidate_answer: &blocked_msg,
+                        route: &route,
+                        steps: &[],
+                        jev: None,
+                        memory_facts: &self.memory.facts,
+                        allow_online: self.allow_online,
+                        simulate_internal_error: self.simulate_eval_error,
+                    },
+                    &self.evaluator_config,
+                );
+                r.verified = true;
+                r.unverified_reason = None;
+                r
+            } else {
+                EvaluationReport::disabled(&self.evaluator_config.weights)
+            };
+            return AgentResult {
+                final_answer: blocked_msg,
+                route,
+                steps: Vec::new(),
+                tool_calls_made: 0,
+                latency_ms: elapsed_ms,
+                ttft_ms: first_token_ms.unwrap_or(elapsed_ms),
+                tokens_per_sec: 0.0,
+                retrieval_source: "security_guard".into(),
+                local_confidence: 1.0,
+                umm_pressure: umm_plan.pressure.as_str().into(),
+                umm_pruned: umm_plan.pruned_now,
+                umm_unpruned: umm_plan.unpruned_now,
+                evaluation: Some(eval_rep),
+            };
+        }
 
         if self.backend != BackendKind::Mock {
             if let Some((sym_steps, mut sym_tools, sym_ans)) =
@@ -335,12 +381,12 @@ impl AgentEngine {
         for (role, content) in self.memory.get_recent_turns(session_id, umm_plan.effective_budget_tokens / 2) {
             messages.push(json_obj([
                 ("role", JsonValue::String(role.into())),
-                ("content", JsonValue::String(content.into())),
+                ("content", JsonValue::String(sanitize_prompt_fragment(content))),
             ]));
         }
         messages.push(json_obj([
             ("role", JsonValue::String("user".into())),
-            ("content", JsonValue::String(user_msg.into())),
+            ("content", JsonValue::String(sanitize_prompt_fragment(user_msg))),
         ]));
 
         let mut steps = Vec::new();
@@ -437,7 +483,7 @@ impl AgentEngine {
         let initial_final = self.mock_corrupt_drafts.pop_front().unwrap_or_else(|| {
             final_answer.unwrap_or_else(|| format!("Reached step limit ({}).", self.max_steps))
         });
-        let (final_str, eval_rep) = self.evaluate_and_correct(
+        let (mut final_str, eval_rep) = self.evaluate_and_correct(
             user_msg,
             initial_final,
             &route,
@@ -446,8 +492,13 @@ impl AgentEngine {
             jev_hit.as_ref(),
             &messages,
         );
+        let node_secrets: Vec<&str> = self.esp32.nodes.values().map(|n| n.shared_token.as_str()).collect();
+        let (redacted_final, redactions) = redact_sensitive_output(&final_str, &node_secrets);
+        if redactions > 0 {
+            final_str = redacted_final;
+        }
         let any_repaired = steps.iter().any(|s| s.repaired_json);
-        if self.backend != BackendKind::Mock {
+        if self.backend != BackendKind::Mock && redactions == 0 {
             self.alignment.maybe_capture_auto_telemetry(
                 user_msg,
                 route.route.as_str(),
@@ -991,8 +1042,13 @@ impl AgentEngine {
                     base_prompt = tok.format_chatml("You are IYAL.", user_msg);
                 } else {
                     for m in messages {
-                        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
-                        let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                        let raw_role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                        let role = match raw_role {
+                            "system" | "user" | "assistant" => raw_role,
+                            _ => "user",
+                        };
+                        let raw_content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                        let content = sanitize_prompt_fragment(raw_content);
                         base_prompt.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
                     }
                     base_prompt.push_str("<|im_start|>assistant\n");

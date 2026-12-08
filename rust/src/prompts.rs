@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::math::{current_unix_secs, format_unix_datetime};
+use crate::safety::sanitize_prompt_fragment;
 
 pub const SINGLE_CONTEXT_MASTER_PROMPT: &str = r#"You are IYAL, a fast private edge assistant controlling tools and room1 ESP32 nodes. Output ONLY valid JSON:
 - Tool: {"tool":"<name>","args":{...}}
@@ -52,16 +53,31 @@ pub fn build_routed_system_prompt(
             if allow_online { "ENABLED" } else { "OFFLINE (refuse web_search)" }
         ));
         if !esp32_nodes.is_empty() {
-            sections.push(format!("NODES: {}", esp32_nodes.join(", ")));
+            let safe_nodes: Vec<String> = esp32_nodes
+                .iter()
+                .map(|n| sanitize_prompt_fragment(n).replace(['\r', '\n'], " "))
+                .collect();
+            sections.push(format!("NODES: {}", safe_nodes.join(", ")));
         }
     }
     if !memory_facts.is_empty() {
-        let facts: Vec<String> = memory_facts.iter().take(12).map(|(k, v)| format!("{k}={v}")).collect();
+        let facts: Vec<String> = memory_facts
+            .iter()
+            .take(12)
+            .map(|(k, v)| {
+                format!(
+                    "{}={}",
+                    sanitize_prompt_fragment(k).replace(['\r', '\n'], " "),
+                    sanitize_prompt_fragment(v).replace(['\r', '\n'], " ")
+                )
+            })
+            .collect();
         sections.push(format!("MEMORY: {}", facts.join("; ")));
     }
     if let Some(sum) = conversation_summary {
         if !sum.trim().is_empty() {
-            sections.push(format!("SUMMARY: {sum}"));
+            let safe_sum = sanitize_prompt_fragment(sum).replace(['\r', '\n'], " ");
+            sections.push(format!("SUMMARY: {safe_sum}"));
         }
     }
     sections.join("\n")

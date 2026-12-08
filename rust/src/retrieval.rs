@@ -11,6 +11,7 @@ use crate::json::{parse_json, JsonValue};
 use crate::math::{current_unix_secs, format_unix_datetime};
 use crate::rag::{JevDecision, LocalRagStore, RagHit};
 use crate::router::RouteKind;
+use crate::safety::{lint_text_safety, sanitize_prompt_fragment};
 
 #[derive(Debug, Clone)]
 pub struct ExternalDoc {
@@ -120,6 +121,11 @@ impl ExternalRetriever for LocalHttpFeedRetriever {
                 .trim()
                 .to_string();
             if !snippet.is_empty() {
+                let snip_audit = lint_text_safety(&snippet);
+                let title_audit = lint_text_safety(&title);
+                if !snip_audit.safe || !title_audit.safe {
+                    continue;
+                }
                 docs.push(ExternalDoc {
                     source: item
                         .get("url")
@@ -127,8 +133,8 @@ impl ExternalRetriever for LocalHttpFeedRetriever {
                         .and_then(|v| v.as_str())
                         .unwrap_or(base)
                         .to_string(),
-                    title,
-                    snippet: snippet.chars().take(360).collect(),
+                    title: sanitize_prompt_fragment(&title),
+                    snippet: sanitize_prompt_fragment(&snippet).chars().take(360).collect(),
                     timestamp_iso: ts.clone(),
                     score: item.get("score").and_then(|v| v.as_f64()).unwrap_or(0.85),
                 });
@@ -144,10 +150,10 @@ pub struct OnlineWebApiRetriever;
 impl OnlineWebApiRetriever {
     fn curl_json(url: &str) -> Option<JsonValue> {
         let out = Command::new("curl")
-            .args(["-sL", "--max-time", "4", "-A", "IYAL-Edge-Agent/2.0", url])
+            .args(["-sL", "--max-time", "4", "--max-filesize", "524288", "-A", "IYAL-Edge-Agent/2.0", url])
             .output()
             .ok()?;
-        if !out.status.success() {
+        if !out.status.success() || out.stdout.len() > 524_288 {
             return None;
         }
         let txt = String::from_utf8_lossy(&out.stdout);
@@ -434,10 +440,17 @@ pub fn format_context_block(outcome: &RetrievalOutcome) -> Option<(String, Optio
             outcome.source_label, outcome.local_confidence, outcome.threshold
         );
         for d in &outcome.external_docs {
-            block.push_str(&format!("\n- ({} @ {}) {}", d.title, d.timestamp_iso, d.snippet));
+            let safe_title = sanitize_prompt_fragment(&d.title).replace(['\r', '\n'], " ");
+            let safe_snip = sanitize_prompt_fragment(&d.snippet).replace(['\r', '\n'], " ");
+            block.push_str(&format!("\n- ({safe_title} @ {}) {safe_snip}", d.timestamp_iso));
         }
         let first = &outcome.external_docs[0];
-        let fallback = Some(format!("[{}: {}] {}", outcome.source_label, first.title, first.snippet));
+        let fallback = Some(format!(
+            "[{}: {}] {}",
+            outcome.source_label,
+            sanitize_prompt_fragment(&first.title),
+            sanitize_prompt_fragment(&first.snippet)
+        ));
         return Some((block, fallback));
     }
     if outcome.jev.confidence >= outcome.threshold && !outcome.jev.hits.is_empty() {
@@ -447,12 +460,13 @@ pub fn format_context_block(outcome: &RetrievalOutcome) -> Option<(String, Optio
             outcome.jev.doc_type, outcome.jev.confidence
         );
         for h in hits {
-            let short: String = h.snippet.chars().take(240).collect();
-            block.push_str(&format!("\n- ({}: {}) {}", h.okf_type, h.title, short));
+            let short: String = sanitize_prompt_fragment(&h.snippet).chars().take(240).collect();
+            let safe_title = sanitize_prompt_fragment(&h.title);
+            block.push_str(&format!("\n- ({}: {safe_title}) {short}", h.okf_type));
         }
         let first = &hits[0];
-        let short: String = first.snippet.chars().take(240).collect();
-        let fallback = Some(format!("[OKF+Jev: {}] {}", first.title, short));
+        let short: String = sanitize_prompt_fragment(&first.snippet).chars().take(240).collect();
+        let fallback = Some(format!("[OKF+Jev: {}] {}", sanitize_prompt_fragment(&first.title), short));
         return Some((block, fallback));
     }
     None

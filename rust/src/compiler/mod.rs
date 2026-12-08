@@ -13,6 +13,8 @@ use crate::tensor::{matvec_f32, CpuFeatures, KernelMode};
 
 pub const IYAL_MAGIC: [u8; 4] = *b"IYAL";
 pub const IYAL_VERSION: u32 = 1;
+const MAX_IYAL_HEADER_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IYAL_VOCAB_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IyalProfile {
@@ -226,6 +228,15 @@ pub fn compile_gguf_to_iyal(
 ) -> Result<JsonValue, String> {
     let t0 = Instant::now();
     let gguf = parse_gguf(gguf_path, true)?;
+    if let Some(ct) = gguf.meta_str("tokenizer.chat_template") {
+        let audit = crate::safety::lint_template_safety(ct);
+        if !audit.safe {
+            return Err(format!(
+                "Refusing to compile GGUF with unsafe chat_template: {}",
+                audit.findings[0].detail
+            ));
+        }
+    }
     let computed_opt;
     let opt_ref = match opt {
         Some(o) => o,
@@ -410,7 +421,11 @@ pub fn compile_gguf_to_iyal(
         let mut written_rel = 0u64;
         for (t, target_off) in tensor_copy_plan {
             if target_off > written_rel {
-                let p = (target_off - written_rel) as usize;
+                let gap = target_off - written_rel;
+                if gap > 4096 {
+                    return Err(format!("Excessive tensor alignment gap ({gap} bytes)"));
+                }
+                let p = gap as usize;
                 let z = vec![0u8; p];
                 write_hashed(&z)?;
                 written_rel = target_off;
@@ -480,8 +495,12 @@ pub fn inspect_iyal(path: &Path) -> Result<IyalHeaderInfo, String> {
     f.read_exact(&mut u8b).map_err(|e| e.to_string())?; // timestamp
     f.read_exact(&mut u4).map_err(|e| e.to_string())?;
     let hdr_len = u32::from_le_bytes(u4) as usize;
-    if hdr_len > 64 * 1024 * 1024 {
-        return Err("IYAL header JSON exceeds limit".into());
+    if hdr_len == 0 || hdr_len > MAX_IYAL_HEADER_BYTES {
+        return Err("IYAL header JSON size out of safe bounds".into());
+    }
+    let cur_pos = f.stream_position().map_err(|e| e.to_string())?;
+    if cur_pos.checked_add(hdr_len as u64).is_none_or(|end| end > file_size) {
+        return Err("IYAL header JSON exceeds file bounds".into());
     }
     let mut hdr_buf = vec![0u8; hdr_len];
     f.read_exact(&mut hdr_buf).map_err(|e| e.to_string())?;
@@ -489,11 +508,42 @@ pub fn inspect_iyal(path: &Path) -> Result<IyalHeaderInfo, String> {
 
     f.read_exact(&mut u8b).map_err(|e| e.to_string())?;
     let vocab_len = u64::from_le_bytes(u8b);
+    if vocab_len > MAX_IYAL_VOCAB_BYTES {
+        return Err(format!("IYAL vocab payload {vocab_len} exceeds 64 MB safety limit"));
+    }
     let vocab_off = f.stream_position().map_err(|e| e.to_string())?;
     let pre_data = vocab_off.checked_add(vocab_len).ok_or("Vocab offset overflow")?;
     let tensor_data_offset = align_up(pre_data, 32)?;
-    if tensor_data_offset + 8 > file_size {
+    if tensor_data_offset.checked_add(8).is_none_or(|end| end > file_size) {
         return Err("IYAL tensor offset out of file bounds".into());
+    }
+    if let Some(arr) = header_json.get("tensors").and_then(|v| v.as_array()) {
+        if arr.len() > 100_000 {
+            return Err("IYAL tensor table exceeds safety limit".into());
+        }
+        let data_end_limit = file_size - 8;
+        let mut spans: Vec<(u64, u64)> = Vec::with_capacity(arr.len());
+        for item in arr {
+            let off_f = item.get("offset").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+            let bsz_f = item.get("byte_size").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+            if !off_f.is_finite() || !bsz_f.is_finite() || off_f < 0.0 || bsz_f < 0.0 {
+                return Err("IYAL contains negative or non-finite tensor offset/size".into());
+            }
+            let off = off_f as u64;
+            let bsz = bsz_f as u64;
+            let abs_start = tensor_data_offset.checked_add(off).ok_or("IYAL tensor start overflow")?;
+            let abs_end = abs_start.checked_add(bsz).ok_or("IYAL tensor end overflow")?;
+            if abs_end > data_end_limit {
+                return Err("IYAL tensor bounds exceed checksummed payload region".into());
+            }
+            spans.push((abs_start, abs_end));
+        }
+        spans.sort_unstable();
+        for win in spans.windows(2) {
+            if win[1].0 < win[0].1 {
+                return Err("Overlapping tensor regions detected in IYAL header".into());
+            }
+        }
     }
     f.seek(SeekFrom::Start(file_size - 8)).map_err(|e| e.to_string())?;
     f.read_exact(&mut u8b).map_err(|e| e.to_string())?;

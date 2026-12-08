@@ -414,8 +414,10 @@ impl BpeTokenizer {
     }
 
     pub fn format_chatml(&self, system_prompt: &str, user_prompt: &str) -> String {
+        let sys = crate::safety::sanitize_prompt_fragment(system_prompt);
+        let usr = crate::safety::sanitize_prompt_fragment(user_prompt);
         format!(
-            "<|im_start|>system\n{system_prompt}<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n"
+            "<|im_start|>system\n{sys}<|im_end|>\n<|im_start|>user\n{usr}<|im_end|>\n<|im_start|>assistant\n"
         )
     }
 }

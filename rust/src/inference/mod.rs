@@ -10,6 +10,7 @@ use crate::compiler::{ggml_type_from_id, inspect_iyal};
 use crate::json::parse_json;
 use crate::model::gguf::{parse_gguf, GgmlType};
 use crate::quantization::{accum_weighted_q8_0, dequantize_row, quantize_q8_0_into, vec_dot_q8_0_f32};
+use crate::safety::lint_template_safety;
 use crate::tensor::{
     add_inplace, apply_rope_partial, delta_net_head_step, l2_norm_inplace, matvec_quant, rmsnorm,
     sigmoid, softplus, softmax_inplace, swiglu_into,
@@ -415,16 +416,64 @@ impl NativeTransformer {
         Ok(())
     }
 
+    fn validate_config_invariants(cfg: &TransformerConfig) -> Result<(), String> {
+        if cfg.n_layers == 0 || cfg.n_layers > 256 {
+            return Err(format!("Model n_layers={} out of safe bounds (1..=256)", cfg.n_layers));
+        }
+        if cfg.n_embd == 0 || cfg.n_embd > 65_536 {
+            return Err(format!("Model n_embd={} out of safe bounds (1..=65536)", cfg.n_embd));
+        }
+        if cfg.n_heads == 0 || cfg.n_heads > 256 {
+            return Err(format!("Model n_heads={} out of safe bounds (1..=256)", cfg.n_heads));
+        }
+        if cfg.n_kv_heads == 0 || cfg.n_kv_heads > cfg.n_heads || (cfg.n_heads % cfg.n_kv_heads != 0) {
+            return Err(format!(
+                "Invalid GQA head configuration: n_heads={}, n_kv_heads={}",
+                cfg.n_heads, cfg.n_kv_heads
+            ));
+        }
+        if cfg.head_dim == 0 || cfg.head_dim > 512 {
+            return Err(format!("Model head_dim={} out of safe bounds (1..=512)", cfg.head_dim));
+        }
+        if cfg.ff_dim == 0 || cfg.ff_dim > 262_144 {
+            return Err(format!("Model ff_dim={} out of safe bounds (1..=262144)", cfg.ff_dim));
+        }
+        if cfg.vocab_size == 0 || cfg.vocab_size > 1_000_000 {
+            return Err(format!("Model vocab_size={} out of safe bounds (1..=1000000)", cfg.vocab_size));
+        }
+        if cfg.max_seq_len == 0 || cfg.max_seq_len > 131_072 {
+            return Err(format!("Model max_seq_len={} out of safe bounds (1..=131072)", cfg.max_seq_len));
+        }
+        if !cfg.rms_eps.is_finite() || cfg.rms_eps <= 0.0 || !cfg.rope_theta.is_finite() || cfg.rope_theta <= 0.0 {
+            return Err("Invalid non-finite or non-positive rms_eps/rope_theta hyperparameters".into());
+        }
+        if cfg.architecture == "qwen35"
+            && (cfg.ssm_group_count == 0
+                || cfg.ssm_time_step_rank == 0
+                || cfg.ssm_state_size == 0
+                || cfg.ssm_inner_size == 0
+                || cfg.ssm_conv_kernel == 0)
+        {
+            return Err("Invalid Qwen3.5 zero SSM hyperparameter".into());
+        }
+        Ok(())
+    }
+
     fn build_from_tensor_map(
         mut cfg: TransformerConfig,
         mut f: File,
         tmap: HashMap<String, TensorSliceMeta>,
         threads: usize,
     ) -> Result<Self, String> {
+        const MAX_TENSOR_ALLOC_BYTES: u64 = 2 * 1024 * 1024 * 1024;
         Self::validate_arch_and_tensors(&cfg.architecture, tmap.keys().map(String::as_str))?;
+        Self::validate_config_invariants(&cfg)?;
 
         let read_raw = |f: &mut File, name: &str| -> Result<(GgmlType, Vec<u64>, Vec<u8>), String> {
             let meta = tmap.get(name).ok_or_else(|| format!("Missing required tensor '{name}'"))?;
+            if meta.byte_size > MAX_TENSOR_ALLOC_BYTES {
+                return Err(format!("Tensor '{name}' size {} exceeds 2 GB allocation cap", meta.byte_size));
+            }
             let mut buf = vec![0u8; meta.byte_size as usize];
             f.seek(SeekFrom::Start(meta.abs_offset)).map_err(|e| e.to_string())?;
             f.read_exact(&mut buf).map_err(|e| e.to_string())?;
@@ -433,7 +482,11 @@ impl NativeTransformer {
 
         let read_vec_f32 = |f: &mut File, name: &str, expected: usize| -> Result<Vec<f32>, String> {
             let (gt, _dims, bytes) = read_raw(f, name)?;
-            dequantize_row(gt, &bytes, expected)
+            let vec = dequantize_row(gt, &bytes, expected)?;
+            if vec.iter().any(|v| !v.is_finite()) {
+                return Err(format!("Corrupted non-finite (NaN/Inf) weight detected in tensor '{name}'"));
+            }
+            Ok(vec)
         };
 
         let read_quant = |f: &mut File, name: &str| -> Result<QuantTensor, String> {
@@ -444,6 +497,18 @@ impl NativeTransformer {
         };
 
         let tok_embeddings = read_quant(&mut f, "token_embd.weight")?;
+        let (tok_be, tok_bb) = tok_embeddings.gtype.block_layout().ok_or("Invalid embed layout")?;
+        let emb_row_bytes = (cfg.n_embd as u64).div_ceil(tok_be) * tok_bb;
+        let min_emb_bytes = (cfg.vocab_size as u64)
+            .checked_mul(emb_row_bytes)
+            .ok_or("Embedding byte size overflow")?;
+        if (tok_embeddings.bytes.len() as u64) < min_emb_bytes {
+            return Err(format!(
+                "token_embd.weight truncated ({} < {min_emb_bytes} bytes for vocab={})",
+                tok_embeddings.bytes.len(),
+                cfg.vocab_size
+            ));
+        }
         let output_norm = read_vec_f32(&mut f, "output_norm.weight", cfg.n_embd)?;
         let output_proj = if tmap.contains_key("output.weight") {
             Some(read_quant(&mut f, "output.weight")?)
@@ -568,6 +633,12 @@ impl NativeTransformer {
     pub fn load_gguf(path: &Path, threads: usize, ctx_override: Option<usize>) -> Result<(Self, BpeTokenizer), String> {
         let gguf = parse_gguf(path, true)?;
         Self::validate_arch_and_tensors(&gguf.architecture, gguf.tensors.iter().map(|t| t.name.as_str()))?;
+        if let Some(ct) = gguf.meta_str("tokenizer.chat_template") {
+            let tmpl_audit = lint_template_safety(ct);
+            if !tmpl_audit.safe {
+                return Err(format!("Blocked unsafe GGUF chat_template: {}", tmpl_audit.findings[0].detail));
+            }
+        }
         let tok = BpeTokenizer::from_gguf(&gguf)?;
         let n_embd = gguf.meta_u64("embedding_length").unwrap_or(512) as usize;
         let n_heads = gguf.meta_u64("attention.head_count").unwrap_or(8) as usize;
@@ -646,20 +717,47 @@ impl NativeTransformer {
         if let Some(arr) = info.header_json.get("tensors").and_then(|v| v.as_array()) {
             for item in arr {
                 let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let tid = item.get("type_id").and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
-                let off = item.get("offset").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-                let bsz = item.get("byte_size").and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
-                let dims = item
+                let tid = item.get("type_id").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                let off_f = item.get("offset").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                let bsz_f = item.get("byte_size").and_then(|v| v.as_f64()).unwrap_or(-1.0);
+                if name.is_empty()
+                    || !tid.is_finite()
+                    || tid < 0.0
+                    || !off_f.is_finite()
+                    || off_f < 0.0
+                    || !bsz_f.is_finite()
+                    || bsz_f < 0.0
+                {
+                    return Err("Malformed tensor descriptor in IYAL header".into());
+                }
+                let gtype = ggml_type_from_id(tid as u32);
+                if gtype == GgmlType::Unknown {
+                    return Err(format!("Unsupported/unknown GGML type id in IYAL tensor '{name}'"));
+                }
+                let off = off_f as u64;
+                let bsz = bsz_f as u64;
+                let abs_offset = info
+                    .tensor_data_offset
+                    .checked_add(off)
+                    .ok_or("IYAL tensor offset overflow")?;
+                let abs_end = abs_offset.checked_add(bsz).ok_or("IYAL tensor end overflow")?;
+                if abs_end > info.file_size.saturating_sub(8) {
+                    return Err(format!("IYAL tensor '{name}' exceeds file bounds"));
+                }
+                let dims: Vec<u64> = item
                     .get("dims")
                     .and_then(|v| v.as_array())
-                    .map(|d| d.iter().filter_map(|n| n.as_f64().map(|x| x as u64)).collect())
+                    .map(|d| d.iter().filter_map(|n| n.as_f64().filter(|x| x.is_finite() && *x >= 1.0).map(|x| x as u64)).collect())
                     .unwrap_or_default();
+                if dims.is_empty() {
+                    return Err(format!("Missing/invalid dimensions for IYAL tensor '{name}'"));
+                }
                 tmap.insert(
                     name,
                     TensorSliceMeta {
-                        gtype: ggml_type_from_id(tid),
+                        gtype,
                         dims,
-                        abs_offset: info.tensor_data_offset + off,
+                        abs_offset,
                         byte_size: bsz,
                     },
                 );
@@ -672,6 +770,12 @@ impl NativeTransformer {
         let mut vbuf = vec![0u8; info.vocab_json_len as usize];
         f.read_exact(&mut vbuf).map_err(|e| e.to_string())?;
         let vj = parse_json(&String::from_utf8_lossy(&vbuf))?;
+        if let Some(ct) = vj.get("chat_template").and_then(|v| v.as_str()) {
+            let tmpl_audit = lint_template_safety(ct);
+            if !tmpl_audit.safe {
+                return Err(format!("Blocked unsafe IYAL chat_template: {}", tmpl_audit.findings[0].detail));
+            }
+        }
         let vocab: Vec<String> = vj
             .get("tokens")
             .and_then(|v| v.as_array())

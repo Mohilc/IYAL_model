@@ -10,6 +10,7 @@ const MAX_ARRAY_LEN: u64 = 1_000_000;
 const MAX_STRING_LEN: u64 = 16 * 1024 * 1024;
 const MAX_TENSOR_COUNT: u64 = 100_000;
 const MAX_KV_COUNT: u64 = 50_000;
+const MAX_ALIGNMENT: u64 = 65_536;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +281,16 @@ fn read_exact_arr<const N: usize>(r: &mut BufReader<File>) -> Result<[u8; N], St
     Ok(buf)
 }
 
+fn verify_min_remaining_bytes(r: &mut BufReader<File>, needed: u64, context: &str) -> Result<(), String> {
+    let cur = r.stream_position().map_err(|e| e.to_string())?;
+    let total = r.get_ref().metadata().map_err(|e| e.to_string())?.len();
+    let rem = total.saturating_sub(cur);
+    if needed > rem {
+        return Err(format!("{context} requires at least {needed} bytes, only {rem} bytes remain"));
+    }
+    Ok(())
+}
+
 fn read_u32(r: &mut BufReader<File>) -> Result<u32, String> {
     Ok(u32::from_le_bytes(read_exact_arr::<4>(r)?))
 }
@@ -379,6 +390,7 @@ fn read_meta_value(r: &mut BufReader<File>, vtype: u32, key: &str, load_vocab_ar
             }
             match elem_type {
                 8 => {
+                    verify_min_remaining_bytes(r, len.saturating_mul(8), "GGUF string array")?;
                     let mut arr = Vec::with_capacity(len as usize);
                     for _ in 0..len {
                         arr.push(read_gguf_str(r)?);
@@ -386,6 +398,8 @@ fn read_meta_value(r: &mut BufReader<File>, vtype: u32, key: &str, load_vocab_ar
                     Ok(GgufMetaValue::StringArray(arr))
                 }
                 6 | 12 => {
+                    let esz = if elem_type == 6 { 4 } else { 8 };
+                    verify_min_remaining_bytes(r, len.saturating_mul(esz), "GGUF float array")?;
                     let mut arr = Vec::with_capacity(len as usize);
                     for _ in 0..len {
                         let v = if elem_type == 6 {
@@ -398,6 +412,8 @@ fn read_meta_value(r: &mut BufReader<File>, vtype: u32, key: &str, load_vocab_ar
                     Ok(GgufMetaValue::FloatArray(arr))
                 }
                 0..=5 | 7 | 10 | 11 => {
+                    let esz = scalar_byte_len(elem_type).unwrap_or(1);
+                    verify_min_remaining_bytes(r, len.saturating_mul(esz), "GGUF int array")?;
                     let mut arr = Vec::with_capacity(len as usize);
                     for _ in 0..len {
                         let mv = read_meta_value(r, elem_type, key, false)?;
@@ -470,9 +486,17 @@ pub fn parse_gguf(path: &Path, load_vocab_arrays: bool) -> Result<GgufModelInfo,
     let alignment = metadata
         .get("general.alignment")
         .and_then(GgufMetaValue::as_u64)
-        .filter(|&a| a >= 1 && a.is_power_of_two())
+        .filter(|&a| a >= 1 && a <= MAX_ALIGNMENT && a.is_power_of_two())
         .unwrap_or(32);
 
+    let pre_tensor_pos = r.stream_position().map_err(|e| e.to_string())?;
+    let rem_bytes = file_size.saturating_sub(pre_tensor_pos);
+    // Minimum serialized tensor descriptor is ~18 bytes; reject header bombs before Vec preallocation.
+    if tensor_count.saturating_mul(16) > rem_bytes {
+        return Err(format!(
+            "GGUF tensor count ({tensor_count}) exceeds remaining file bytes ({rem_bytes})"
+        ));
+    }
     let mut tensors = Vec::with_capacity(tensor_count as usize);
     let mut type_histogram: BTreeMap<String, usize> = BTreeMap::new();
     let mut total_tensor_bytes: u64 = 0;
@@ -480,6 +504,9 @@ pub fn parse_gguf(path: &Path, load_vocab_arrays: bool) -> Result<GgufModelInfo,
 
     for _ in 0..tensor_count {
         let name = read_gguf_str(&mut r)?;
+        if name.trim().is_empty() || name.contains('\0') {
+            return Err("Invalid empty or NUL tensor name in GGUF".into());
+        }
         let n_dims = read_u32(&mut r)?;
         if n_dims == 0 || n_dims > 8 {
             return Err(format!("Invalid n_dims={n_dims} for tensor '{name}'"));
@@ -488,12 +515,21 @@ pub fn parse_gguf(path: &Path, load_vocab_arrays: bool) -> Result<GgufModelInfo,
         let mut elems: u64 = 1;
         for _ in 0..n_dims {
             let d = read_u64(&mut r)?;
+            if d == 0 {
+                return Err(format!("Zero dimension not allowed for tensor '{name}'"));
+            }
             elems = elems.checked_mul(d).ok_or("Tensor dimension product overflow")?;
             dims.push(d);
         }
         let raw_type = read_u32(&mut r)?;
         let ggml_type = GgmlType::from_u32(raw_type);
         let offset = read_u64(&mut r)?;
+        if offset % alignment != 0 && alignment > 1 {
+            // Allow unaligned offsets only if explicitly within bounds, but disallow wrapped huge offsets.
+            if offset > file_size {
+                return Err(format!("Tensor '{name}' offset ({offset}) exceeds file size"));
+            }
+        }
         let byte_size = ggml_type.tensor_byte_size(&dims)?;
         *type_histogram.entry(ggml_type.name().to_string()).or_insert(0) += 1;
         total_tensor_bytes = total_tensor_bytes.checked_add(byte_size).ok_or("Total tensor bytes overflow")?;
@@ -515,6 +551,7 @@ pub fn parse_gguf(path: &Path, load_vocab_arrays: bool) -> Result<GgufModelInfo,
         ));
     }
 
+    let mut spans: Vec<(u64, u64, &str)> = Vec::with_capacity(tensors.len());
     for t in &tensors {
         let abs_start = tensor_data_offset.checked_add(t.offset).ok_or("Tensor start overflow")?;
         let abs_end = abs_start.checked_add(t.byte_size).ok_or("Tensor end overflow")?;
@@ -522,6 +559,17 @@ pub fn parse_gguf(path: &Path, load_vocab_arrays: bool) -> Result<GgufModelInfo,
             return Err(format!(
                 "Tensor '{}' bounds [{}..{}] exceed file size {}",
                 t.name, abs_start, abs_end, file_size
+            ));
+        }
+        spans.push((abs_start, abs_end, t.name.as_str()));
+    }
+    spans.sort_by_key(|&(s, e, _)| (s, e));
+    for win in spans.windows(2) {
+        let (s1, e1, n1) = win[0];
+        let (s2, _, n2) = win[1];
+        if s2 < e1 {
+            return Err(format!(
+                "Overlapping GGUF tensor regions detected between '{n1}' ([{s1}..{e1}]) and '{n2}' (starts at {s2})"
             ));
         }
     }
