@@ -242,13 +242,23 @@ impl LocalRagStore {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        // Offloaded chunks have empty in-memory `content`; recover their text from the page file
+        // so that persisting the index never discards notes that are currently paged out.
+        let mut page_file = self
+            .page_file_path()
+            .and_then(|p| std::fs::File::open(p).ok());
         let arr: Vec<JsonValue> = self
             .chunks
             .iter()
             .map(|c| {
+                let content = if c.content.is_empty() {
+                    read_page(page_file.as_mut(), c.page_slice).unwrap_or_default()
+                } else {
+                    c.content.clone()
+                };
                 json_obj([
                     ("source", JsonValue::String(c.source.clone())),
-                    ("content", JsonValue::String(c.content.clone())),
+                    ("content", JsonValue::String(content)),
                     ("okf_type", JsonValue::String(c.okf_type.clone())),
                     ("title", JsonValue::String(c.title.clone())),
                     ("trust", JsonValue::String(c.trust.clone())),
@@ -293,10 +303,16 @@ impl LocalRagStore {
     /// Unified-memory pruning: offload dense embeddings (and disk-backed chunk text) under low RAM.
     pub fn prune_to_low_ram(&mut self) -> usize {
         let page_path = self.page_file_path();
-        let mut page_file = page_path
-            .as_ref()
-            .and_then(|p| std::fs::File::create(p).ok());
-        let mut offset = 0u64;
+        // Append-only: existing page slices must stay valid across repeated prunes, so the
+        // page file is never truncated here. Already-paged chunks are skipped below.
+        let mut page_file = page_path.as_ref().and_then(|p| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .read(true)
+                .open(p)
+                .ok()
+        });
         let mut pruned_count = 0usize;
 
         for chunk in &mut self.chunks {
@@ -307,11 +323,12 @@ impl LocalRagStore {
             if let Some(f) = page_file.as_mut() {
                 if !chunk.content.is_empty() {
                     let bytes = chunk.content.as_bytes();
-                    if f.write_all(bytes).is_ok() {
-                        chunk.page_slice = Some((offset, bytes.len()));
-                        offset += bytes.len() as u64;
-                        chunk.content.clear();
-                        chunk.content.shrink_to_fit();
+                    if let Ok(off) = f.seek(SeekFrom::End(0)) {
+                        if f.write_all(bytes).is_ok() {
+                            chunk.page_slice = Some((off, bytes.len()));
+                            chunk.content.clear();
+                            chunk.content.shrink_to_fit();
+                        }
                     }
                 }
             }
@@ -590,4 +607,6 @@ impl LocalRagStore {
     }
     #[allow(dead_code)]
     pub fn search(&self, _: &str, _: usize) -> Vec<RagHit> { Vec::new() }
+}
+, _: &str, _: usize) -> Vec<RagHit> { Vec::new() }
 }
