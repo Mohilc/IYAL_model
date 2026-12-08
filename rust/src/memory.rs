@@ -69,6 +69,10 @@ impl MemoryStore {
     }
 
     pub fn persist(&self) {
+        let _ = self.try_persist();
+    }
+
+    fn try_persist(&self) -> std::io::Result<()> {
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -93,9 +97,8 @@ impl MemoryStore {
         );
         let root = json_obj([("facts", facts_j), ("summaries", sums_j), ("turns", turns_j)]);
         let tmp = Path::new(&format!("{}.tmp", self.path.display())).to_path_buf();
-        if std::fs::write(&tmp, root.to_json_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
-        }
+        std::fs::write(&tmp, root.to_json_string())?;
+        std::fs::rename(&tmp, &self.path)
     }
 
     pub fn save_fact(&mut self, key: &str, value: &str) {
@@ -166,6 +169,61 @@ impl MemoryStore {
         p
     }
 
+    /// Append evicted turns to the cold archive. On any failure the file is rolled back to its
+    /// previous length and an error is returned so the caller keeps the turns in RAM.
+    fn append_archive(&self, session_id: &str, evicted: &[TurnEntry]) -> std::io::Result<()> {
+        use std::io::Write;
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let arch = self.archive_path();
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&arch)?;
+        let start_len = f.metadata()?.len();
+        let mut buf = String::new();
+        for t in evicted {
+            let rec = json_obj([
+                ("session", JsonValue::String(session_id.to_string())),
+                ("role", JsonValue::String(t.role.clone())),
+                ("content", JsonValue::String(t.content.clone())),
+            ]);
+            buf.push_str(&rec.to_json_string());
+            buf.push('\n');
+        }
+        let res = f.write_all(buf.as_bytes()).and_then(|_| f.sync_data());
+        if res.is_err() {
+            let _ = f.set_len(start_len);
+        }
+        res
+    }
+
+    /// Remove all active and archived state for one session (other sessions are untouched).
+    pub fn clear_session(&mut self, session_id: &str) -> std::io::Result<()> {
+        let arch = self.archive_path();
+        match std::fs::read_to_string(&arch) {
+            Ok(raw) => {
+                let mut kept = String::new();
+                for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+                    let belongs = match parse_json(line) {
+                        Ok(v) => v.get("session").and_then(|s| s.as_str()) == Some(session_id),
+                        Err(_) => false,
+                    };
+                    if !belongs {
+                        kept.push_str(line);
+                        kept.push('\n');
+                    }
+                }
+                let tmp = PathBuf::from(format!("{}.tmp", arch.display()));
+                std::fs::write(&tmp, kept)?;
+                std::fs::rename(&tmp, &arch)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        self.turns.remove(session_id);
+        self.summaries.remove(session_id);
+        self.try_persist()
+    }
+
     /// Evict older turns from heap RAM to an append-only cold JSONL archive, preserving summary.
     pub fn archive_cold_turns(&mut self, session_id: &str, keep_recent: usize) -> usize {
         let Some(entries) = self.turns.get(session_id) else { return 0 };
@@ -176,20 +234,9 @@ impl MemoryStore {
         let evicted = entries[..split_idx].to_vec();
         let kept = entries[split_idx..].to_vec();
 
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let arch = self.archive_path();
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&arch) {
-            use std::io::Write;
-            for t in &evicted {
-                let rec = json_obj([
-                    ("session", JsonValue::String(session_id.to_string())),
-                    ("role", JsonValue::String(t.role.clone())),
-                    ("content", JsonValue::String(t.content.clone())),
-                ]);
-                let _ = writeln!(f, "{}", rec.to_json_string());
-            }
+        // Only evict from heap RAM after the archive write has been durably committed.
+        if self.append_archive(session_id, &evicted).is_err() {
+            return 0;
         }
 
         // Preserve concise rolling summary before freeing heap entries.
@@ -221,7 +268,10 @@ impl MemoryStore {
         let mut evicted = 0usize;
         for sess in inactive {
             evicted += self.archive_cold_turns(&sess, 0);
-            self.turns.remove(&sess);
+            // archive_cold_turns leaves turns in place if archiving failed; only drop emptied sessions.
+            if self.turns.get(&sess).map_or(true, |e| e.is_empty()) {
+                self.turns.remove(&sess);
+            }
         }
         evicted
     }

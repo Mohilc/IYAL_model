@@ -441,9 +441,10 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
 
     if method == "POST" && path == "/api/session/clear" {
         let mut eng = state.engine.lock().unwrap();
-        eng.memory.turns.remove("web");
-        eng.memory.summaries.remove("web");
-        eng.memory.persist();
+        if eng.memory.clear_session("web").is_err() {
+            write_http(&mut stream, 500, "application/json", b"{\"status\":\"error\",\"error\":\"failed to clear session history\"}");
+            return;
+        }
         write_http(&mut stream, 200, "application/json", b"{\"status\":\"ok\"}");
         return;
     }
