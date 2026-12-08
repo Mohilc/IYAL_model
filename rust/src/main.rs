@@ -91,8 +91,14 @@ fn resolve_auto_backend(recommended_tag: &str) -> (BackendKind, Option<String>) 
             }
         }
     }
-    if let Some((200, _)) = http::http_get_quick("http://127.0.0.1:8080/health", 150) {
-        return (BackendKind::LlamaServer, None);
+    resolve_llama_server_only()
+}
+
+fn resolve_llama_server_only() -> (BackendKind, Option<String>) {
+    if backend_compiled(BackendKind::LlamaServer) {
+        if let Some((200, _)) = http::http_get_quick("http://127.0.0.1:8080/health", 150) {
+            return (BackendKind::LlamaServer, None);
+        }
     }
     (BackendKind::Mock, None)
 }
@@ -182,6 +188,19 @@ fn main() {
 
     let cmd = positional.first().map(String::as_str).unwrap_or("hardware");
     let weights = default_weights_path();
+    let explicit_kind = match backend_arg.as_str() {
+        "ollama" => Some(BackendKind::Ollama),
+        "llama_server" | "llamacpp" => Some(BackendKind::LlamaServer),
+        _ => None,
+    };
+    if let Some(kind) = explicit_kind {
+        if !backend_compiled(kind) {
+            eprintln!(
+                "error: backend `{backend_arg}` is not compiled into this build profile; choose another --backend or rebuild with its feature enabled."
+            );
+            std::process::exit(2);
+        }
+    }
     let (backend, auto_model) = match backend_arg.as_str() {
         "ollama" => (BackendKind::Ollama, None),
         "llama_server" | "llamacpp" => (BackendKind::LlamaServer, None),
@@ -495,30 +514,58 @@ fn execute_adaptive_bundle(plan: &json::JsonValue, bundle_dir: &Path) -> Result<
         "--no-default-features",
         "--features",
         feature,
+        // Human diagnostics go to stderr; compiler-artifact records (with exact executable paths) go to stdout.
+        "--message-format",
+        "json-render-diagnostics",
     ]);
     if target_triple != "native" {
         cmd.args(["--target", target_triple]);
     }
-    let status = cmd.status().map_err(|e| format!("Failed invoking cargo: {e}"))?;
-    if !status.success() {
-        return Err(format!("cargo build exited with status {status}"));
+    cmd.stderr(std::process::Stdio::inherit());
+    let output = cmd.output().map_err(|e| format!("Failed invoking cargo: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("cargo build exited with status {}", output.status));
+    }
+
+    // Use Cargo's reported executable for the selected target/profile, not a guessed path.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let bin_src: PathBuf = stdout
+        .lines()
+        .filter_map(|line| {
+            let v = json::parse_json(line).ok()?;
+            if v.get("reason")?.as_str()? != "compiler-artifact" {
+                return None;
+            }
+            let target = v.get("target")?;
+            if target.get("name")?.as_str()? != "iyal-rs" {
+                return None;
+            }
+            let is_bin = target.get("kind")?.as_array()?.iter().any(|k| k.as_str() == Some("bin"));
+            if !is_bin {
+                return None;
+            }
+            v.get("executable")?.as_str().map(PathBuf::from)
+        })
+        .last()
+        .ok_or_else(|| "cargo did not report an iyal-rs executable artifact".to_string())?;
+    if !bin_src.is_file() {
+        return Err(format!("built executable not found at {}", bin_src.display()));
     }
 
     std::fs::create_dir_all(bundle_dir).map_err(|e| e.to_string())?;
-    let bin_name = if cfg!(windows) { "iyal-rs.exe" } else { "iyal-rs" };
-    let target_base = if Path::new("rust/target").is_dir() { Path::new("rust/target") } else { Path::new("target") };
-    let bin_src = if target_triple != "native" {
-        target_base.join(target_triple).join(cargo_profile).join(bin_name)
-    } else {
-        target_base.join(cargo_profile).join(bin_name)
-    };
+    let bin_name = bin_src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("iyal-rs")
+        .to_string();
     let mut artifacts = Vec::new();
-    if bin_src.is_file() {
-        let dst = bundle_dir.join(bin_name);
-        std::fs::copy(&bin_src, &dst).map_err(|e| e.to_string())?;
+    {
+        // The executable must be packaged; any copy or read failure aborts before a manifest is written.
+        let dst = bundle_dir.join(&bin_name);
+        std::fs::copy(&bin_src, &dst).map_err(|e| format!("failed to package executable: {e}"))?;
         let bytes = std::fs::read(&dst).map_err(|e| e.to_string())?;
         artifacts.push(json::json_obj([
-            ("file", json::JsonValue::String(bin_name.into())),
+            ("file", json::JsonValue::String(bin_name.clone())),
             ("bytes", json::JsonValue::Number(bytes.len() as f64)),
             ("sha256", json::JsonValue::String(safety::sha256_hex(&bytes))),
         ]));
@@ -979,6 +1026,12 @@ mod tests {
             false
         };
         let safe_res = eng_safe.run_with_confirm("Turn on the heater in room1.", "s", Some(&mut deny_cb));
+        assert_eq!(confirm_calls.load(Ordering::SeqCst), 1); // physical ESP32 command never retried automatically
+        assert!(safe_res.final_answer.to_lowercase().contains("confirm"));
+        assert!(safe_res.evaluation.as_ref().unwrap().verified);
+    }
+}
+ater in room1.", "s", Some(&mut deny_cb));
         assert_eq!(confirm_calls.load(Ordering::SeqCst), 1); // physical ESP32 command never retried automatically
         assert!(safe_res.final_answer.to_lowercase().contains("confirm"));
         assert!(safe_res.evaluation.as_ref().unwrap().verified);
