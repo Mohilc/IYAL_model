@@ -1,6 +1,9 @@
 //! Persistent Pure-Rust OKF + Hybrid RAG + System-1 Jev-style Reranker & Sufficiency Gate.
 
+#[cfg(feature = "rag-okf")]
+mod inner {
 use std::collections::HashSet;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::json::{json_obj, parse_json, JsonValue};
@@ -25,6 +28,9 @@ pub struct RagChunk {
     pub title: String,
     pub tags: Vec<String>,
     pub trust: String,
+    pub simhash: u64,
+    pub page_slice: Option<(u64, usize)>,
+    pub pruned: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -233,8 +239,50 @@ pub fn hash_trigram_embed(text: &str) -> Vec<f32> {
     vec
 }
 
+fn simhash64(text: &str) -> u64 {
+    let mut acc = [0i32; 64];
+    for tok in tokenize_content(text) {
+        let (h1, h2) = fnv1a_pair(&tok);
+        let h = ((h1 as u64) << 32) | (h2 as u64);
+        for bit in 0..64 {
+            if ((h >> bit) & 1) == 1 {
+                acc[bit] += 1;
+            } else {
+                acc[bit] -= 1;
+            }
+        }
+    }
+    let mut sig = 0u64;
+    for bit in 0..64 {
+        if acc[bit] >= 0 {
+            sig |= 1u64 << bit;
+        }
+    }
+    sig
+}
+
+fn simhash_similarity(a: u64, b: u64) -> f64 {
+    let dist = (a ^ b).count_ones() as f64;
+    1.0 - (dist / 64.0)
+}
+
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
     a.iter().zip(b.iter()).map(|(&x, &y)| (x as f64) * (y as f64)).sum()
+}
+
+fn read_page(file: Option<&mut std::fs::File>, slice: Option<(u64, usize)>) -> Option<String> {
+    let (f, (off, len)) = (file?, slice?);
+    if f.seek(SeekFrom::Start(off)).is_err() {
+        return None;
+    }
+    let mut buf = vec![0u8; len];
+    if f.read_exact(&mut buf).is_err() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).to_string())
 }
 
 pub struct LocalRagStore {
@@ -280,13 +328,23 @@ impl LocalRagStore {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        // Offloaded chunks have empty in-memory `content`; recover their text from the page file
+        // so that persisting the index never discards notes that are currently paged out.
+        let mut page_file = self
+            .page_file_path()
+            .and_then(|p| std::fs::File::open(p).ok());
         let arr: Vec<JsonValue> = self
             .chunks
             .iter()
             .map(|c| {
+                let content = if c.content.is_empty() {
+                    read_page(page_file.as_mut(), c.page_slice).unwrap_or_default()
+                } else {
+                    c.content.clone()
+                };
                 json_obj([
                     ("source", JsonValue::String(c.source.clone())),
-                    ("content", JsonValue::String(c.content.clone())),
+                    ("content", JsonValue::String(content)),
                     ("okf_type", JsonValue::String(c.okf_type.clone())),
                     ("title", JsonValue::String(c.title.clone())),
                     ("trust", JsonValue::String(c.trust.clone())),
@@ -304,6 +362,7 @@ impl LocalRagStore {
     fn push_chunk(&mut self, source: &str, content: &str, meta: &OkfMeta) {
         let embedding = hash_trigram_embed(content);
         let tokens: HashSet<String> = tokenize_content(content).into_iter().collect();
+        let simhash = simhash64(content);
         self.chunks.push(RagChunk {
             source: source.to_string(),
             content: content.to_string(),
@@ -313,7 +372,108 @@ impl LocalRagStore {
             title: meta.title.clone(),
             tags: meta.tags.clone(),
             trust: meta.trust.clone(),
+            simhash,
+            page_slice: None,
+            pruned: false,
         });
+    }
+
+    fn page_file_path(&self) -> Option<PathBuf> {
+        self.path.as_ref().map(|p| {
+            let mut pb = p.clone();
+            pb.set_file_name("iyal_rag_pages.bin");
+            pb
+        })
+    }
+
+    /// Unified-memory pruning: offload dense embeddings (and disk-backed chunk text) under low RAM.
+    pub fn prune_to_low_ram(&mut self) -> usize {
+        let page_path = self.page_file_path();
+        // Append-only: existing page slices must stay valid across repeated prunes, so the
+        // page file is never truncated here. Already-paged chunks are skipped below.
+        let mut page_file = page_path.as_ref().and_then(|p| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .read(true)
+                .open(p)
+                .ok()
+        });
+        let mut pruned_count = 0usize;
+
+        for chunk in &mut self.chunks {
+            if !chunk.embedding.is_empty() {
+                chunk.embedding.clear();
+                chunk.embedding.shrink_to_fit();
+            }
+            if let Some(f) = page_file.as_mut() {
+                if !chunk.content.is_empty() {
+                    let bytes = chunk.content.as_bytes();
+                    if let Ok(off) = f.seek(SeekFrom::End(0)) {
+                        if f.write_all(bytes).is_ok() {
+                            chunk.page_slice = Some((off, bytes.len()));
+                            chunk.content.clear();
+                            chunk.content.shrink_to_fit();
+                        }
+                    }
+                }
+            }
+            if !chunk.pruned {
+                chunk.pruned = true;
+                pruned_count += 1;
+            }
+        }
+        pruned_count
+    }
+
+    /// Unified-memory on-demand un-pruning: rehydrate only the top-K relevant chunks for a complex task.
+    pub fn unprune_for_query(&mut self, query: &str, top_k: usize) -> usize {
+        let q_tokens = tokenize_content(query);
+        let q_sim = simhash64(query);
+        let mut ranked: Vec<(usize, f64)> = self
+            .chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.pruned)
+            .map(|(idx, c)| {
+                let lex = q_tokens.iter().filter(|t| c.tokens.contains(*t)).count() as f64;
+                let tag = q_tokens
+                    .iter()
+                    .filter(|t| c.tags.iter().any(|tg| tg == *t) || c.title.to_lowercase().contains(t.as_str()))
+                    .count() as f64;
+                let sim = simhash_similarity(q_sim, c.simhash);
+                (idx, lex * 2.0 + tag * 1.5 + sim)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        ranked.truncate(top_k.max(1));
+
+        let page_path = self.page_file_path();
+        let mut page_file = page_path
+            .as_ref()
+            .and_then(|p| std::fs::File::open(p).ok());
+        let mut restored = 0usize;
+
+        for (idx, _) in ranked {
+            let chunk = &mut self.chunks[idx];
+            if chunk.content.is_empty() {
+                if let Some(restored_txt) = read_page(page_file.as_mut(), chunk.page_slice) {
+                    chunk.content = restored_txt;
+                }
+            }
+            if chunk.embedding.is_empty() && !chunk.content.is_empty() {
+                chunk.embedding = hash_trigram_embed(&chunk.content);
+            }
+            if !chunk.content.is_empty() {
+                chunk.pruned = false;
+                restored += 1;
+            }
+        }
+        restored
+    }
+
+    pub fn pruned_count(&self) -> usize {
+        self.chunks.iter().filter(|c| c.pruned).count()
     }
 
     pub fn has_source_prefix(&self, prefix: &str) -> bool {
@@ -372,6 +532,16 @@ impl LocalRagStore {
 
     /// Jev-style System-1 retrieval: calibrated logistic reranker + sufficiency gate ("Noul").
     pub fn search_jev(&self, query: &str, top_k: usize, type_filter: Option<&str>) -> JevDecision {
+        self.search_jev_with_threshold(query, top_k, type_filter, 0.56)
+    }
+
+    pub fn search_jev_with_threshold(
+        &self,
+        query: &str,
+        top_k: usize,
+        type_filter: Option<&str>,
+        min_confidence: f64,
+    ) -> JevDecision {
         let q_tokens = tokenize_content(query);
         let eff_query = if q_tokens.is_empty() {
             query.to_string()
@@ -379,17 +549,23 @@ impl LocalRagStore {
             q_tokens.join(" ")
         };
         let q_vec = hash_trigram_embed(&eff_query);
+        let q_sim = simhash64(&eff_query);
         let type_req = type_filter.map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty());
 
         let mut scored: Vec<RagHit> = self
             .chunks
             .iter()
+            .filter(|chunk| !chunk.content.is_empty())
             .filter(|chunk| match &type_req {
                 Some(tf) => chunk.okf_type == *tf,
                 None => true,
             })
             .filter_map(|chunk| {
-                let cos = cosine(&q_vec, &chunk.embedding).max(0.0);
+                let cos = if chunk.embedding.is_empty() {
+                    simhash_similarity(q_sim, chunk.simhash) * 0.65
+                } else {
+                    cosine(&q_vec, &chunk.embedding).max(0.0)
+                };
                 let lex_hits = q_tokens.iter().filter(|t| chunk.tokens.contains(*t)).count();
                 let lex_recall = if q_tokens.is_empty() {
                     0.0
@@ -468,7 +644,7 @@ impl LocalRagStore {
         scored.truncate(top_k.max(1));
 
         let contradiction = conflict_reason.is_some();
-        let sufficient = !contradiction && confidence >= 0.56 && (coverage >= 0.25 || q_tokens.is_empty());
+        let sufficient = !contradiction && confidence >= min_confidence && (coverage >= 0.25 || q_tokens.is_empty());
         let abstain = !sufficient;
         let noul_reason = if let Some(r) = conflict_reason {
             r
@@ -498,4 +674,70 @@ impl LocalRagStore {
     pub fn search(&self, query: &str, top_k: usize) -> Vec<RagHit> {
         self.search_jev(query, top_k, None).hits
     }
+}
+}
+
+#[cfg(feature = "rag-okf")]
+pub use inner::*;
+
+#[cfg(not(feature = "rag-okf"))]
+#[derive(Debug, Clone)]
+pub struct RagHit {
+    pub source: String,
+    pub snippet: String,
+    pub score: f64,
+    pub okf_type: String,
+    pub title: String,
+}
+
+#[cfg(not(feature = "rag-okf"))]
+#[derive(Debug, Clone)]
+pub struct JevDecision {
+    pub sufficient: bool,
+    pub confidence: f64,
+    pub coverage: f64,
+    pub contradiction: bool,
+    pub abstain: bool,
+    pub noul_reason: String,
+    pub doc_type: String,
+    pub hits: Vec<RagHit>,
+}
+
+#[cfg(not(feature = "rag-okf"))]
+#[derive(Debug, Clone)]
+pub struct RagChunkStub;
+
+#[cfg(not(feature = "rag-okf"))]
+pub struct LocalRagStore {
+    pub path: Option<std::path::PathBuf>,
+    pub chunks: Vec<RagChunkStub>,
+}
+
+#[cfg(not(feature = "rag-okf"))]
+impl LocalRagStore {
+    pub fn new() -> Self { Self { path: None, chunks: Vec::new() } }
+    pub fn load(path: std::path::PathBuf) -> Self { Self { path: Some(path), chunks: Vec::new() } }
+    pub fn has_source_prefix(&self, _: &str) -> bool { false }
+    pub fn ingest_text(&mut self, _: &str, _: &str) -> usize { 0 }
+    pub fn ingest_path(&mut self, _: &std::path::Path) -> usize { 0 }
+    pub fn prune_to_low_ram(&mut self) -> usize { 0 }
+    pub fn unprune_for_query(&mut self, _: &str, _: usize) -> usize { 0 }
+    pub fn pruned_count(&self) -> usize { 0 }
+    pub fn search_jev(&self, _: &str, _: usize, _: Option<&str>) -> JevDecision {
+        JevDecision {
+            sufficient: false,
+            confidence: 0.0,
+            coverage: 0.0,
+            contradiction: false,
+            abstain: true,
+            noul_reason: "rag_okf_disabled".into(),
+            doc_type: "general".into(),
+            hits: Vec::new(),
+        }
+    }
+    pub fn search_jev_with_threshold(&self, _: &str, _: usize, _: Option<&str>, _: f64) -> JevDecision {
+        self.search_jev("", 0, None)
+    }
+    #[allow(dead_code)]
+    pub fn search(&self, _: &str, _: usize) -> Vec<RagHit> { Vec::new() }
 }

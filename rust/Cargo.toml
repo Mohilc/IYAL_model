@@ -12,9 +12,36 @@ path = "src/bin/iyal.rs"
 name = "iyal-rs"
 path = "src/bin/iyal-rs.rs"
 
+[features]
+default = ["profile-workstation"]
+
+# Granular zero-dependency capability gates
+umm = []
+rag-okf = []
+esp32-http = []
+backend-native = []
+backend-ollama = []
+backend-llamaserver = []
+http-ui = []
+trainer-cli = []
+
+# Hardware-aware target compilation profiles (eliminates unused modules via dead-code stripping)
+profile-iot = ["umm", "esp32-http"]
+profile-mobile = ["umm", "rag-okf", "esp32-http", "backend-llamaserver"]
+profile-laptop = ["umm", "rag-okf", "esp32-http", "backend-native", "backend-ollama", "backend-llamaserver", "http-ui"]
+profile-workstation = ["profile-laptop", "trainer-cli"]
+
 [profile.release]
 opt-level = 3
 lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release-compact]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true

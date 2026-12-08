@@ -1,21 +1,8 @@
 //! Pure-Rust HTTP/1.1 client and multi-threaded HTTP/SSE Web UI server with interactive confirm.
 
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use crate::agent::{run_benchmark, AgentEngine, BackendKind};
-use crate::compiler::{auto_optimize_hardware, compile_gguf_to_iyal, IyalProfile};
-use crate::hardware::list_model_catalog;
-use crate::json::{json_obj, parse_json, JsonValue};
-use crate::model::{discovery::discover_all_models, gguf::parse_gguf, inspect_path_record, ModelRegistry};
-use crate::retrieval::LocalHttpFeedRetriever;
-use crate::router::HybridRouter;
-use crate::tensor::CpuFeatures;
+use std::net::{IpAddr, TcpStream};
+use std::time::Duration;
 
 pub fn is_local_lan_host(host: &str) -> bool {
     let h = host.trim().to_lowercase();
@@ -44,6 +31,7 @@ pub fn parse_http_url(url: &str) -> Result<(String, u16, String), String> {
     Ok((host, port, path.to_string()))
 }
 
+#[allow(dead_code)]
 pub fn http_get_quick(url: &str, timeout_ms: u64) -> Option<(u16, String)> {
     let (host, port, path) = parse_http_url(url).ok()?;
     let addr: std::net::SocketAddr = format!("{host}:{port}").parse().ok()?;
@@ -59,6 +47,7 @@ pub fn http_get_quick(url: &str, timeout_ms: u64) -> Option<(u16, String)> {
     Some((status, body.to_string()))
 }
 
+#[allow(dead_code)]
 pub fn http_post_json(
     url: &str,
     headers: &[(&str, &str)],
@@ -96,6 +85,7 @@ pub fn http_post_json(
 }
 
 /// Stream HTTP lines from Ollama or OpenAI/llama-server chunked/SSE responses for zero-lag TTFT.
+#[allow(dead_code)]
 pub fn http_post_stream<F>(
     url: &str,
     body: &str,
@@ -189,6 +179,29 @@ where
     }
     Ok(status)
 }
+
+#[cfg(feature = "http-ui")]
+mod ui_server {
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::agent::{run_benchmark, AgentEngine, BackendKind};
+#[cfg(feature = "backend-native")]
+use crate::compiler::{auto_optimize_hardware, compile_gguf_to_iyal, IyalProfile};
+use crate::evaluator::EvaluatorWeights;
+use crate::hardware::list_model_catalog;
+use crate::http::{http_get_quick, http_post_stream};
+use crate::json::{json_obj, parse_json, JsonValue};
+#[cfg(feature = "backend-native")]
+use crate::model::{discovery::discover_all_models, gguf::parse_gguf, inspect_path_record, ModelRegistry};
+use crate::retrieval::LocalHttpFeedRetriever;
+use crate::router::HybridRouter;
+use crate::tensor::CpuFeatures;
 
 #[derive(Default)]
 pub struct ConfirmationBroker {
@@ -362,6 +375,10 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                 ("n_ctx", JsonValue::Number(eng.recommendation.n_ctx as f64)),
             ])),
             ("rag_chunks", JsonValue::Number(eng.rag.chunks.len() as f64)),
+            ("umm", eng.umm.status_json(&eng.rag)),
+            ("evaluation_enabled", JsonValue::Bool(eng.evaluator_config.enabled)),
+            ("evaluator_weights", eng.evaluator_config.weights.to_json()),
+            ("build_profile", JsonValue::String(crate::build_profile_name().into())),
             ("memory_facts", JsonValue::Object(eng.memory.facts.iter().map(|(k, v)| (k.clone(), JsonValue::String(v.clone()))).collect())),
             ("esp32_room1", eng.esp32.room_status_json("room1")),
         ]);
@@ -396,10 +413,19 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         if let Some(on) = req_json.get("allow_online").and_then(|v| v.as_bool()) {
             eng.set_online(on);
         }
+        if let Some(ev_on) = req_json.get("evaluation_enabled").and_then(|v| v.as_bool()) {
+            eng.evaluator_config.enabled = ev_on;
+        }
+        if let Some(w_obj) = req_json.get("evaluator_weights") {
+            if w_obj.as_object().is_some() {
+                eng.evaluator_config.weights = EvaluatorWeights::from_json(w_obj);
+            }
+        }
         let ok = json_obj([
             ("status", JsonValue::String("ok".into())),
             ("backend", JsonValue::String(eng.backend_name().into())),
             ("model", JsonValue::String(eng.model_name.clone())),
+            ("evaluation_enabled", JsonValue::Bool(eng.evaluator_config.enabled)),
         ]);
         write_http(&mut stream, 200, "application/json", ok.to_json_string().as_bytes());
         return;
@@ -426,9 +452,10 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
 
     if method == "POST" && path == "/api/session/clear" {
         let mut eng = state.engine.lock().unwrap();
-        eng.memory.turns.remove("web");
-        eng.memory.summaries.remove("web");
-        eng.memory.persist();
+        if eng.memory.clear_session("web").is_err() {
+            write_http(&mut stream, 500, "application/json", b"{\"status\":\"error\",\"error\":\"failed to clear session history\"}");
+            return;
+        }
         write_http(&mut stream, 200, "application/json", b"{\"status\":\"ok\"}");
         return;
     }
@@ -444,8 +471,12 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             if let Some(on) = req_json.get("allow_online").and_then(|v| v.as_bool()) {
                 eng.set_online(on);
             }
+            if let Some(ev_on) = req_json.get("evaluation_enabled").and_then(|v| v.as_bool()) {
+                eng.evaluator_config.enabled = ev_on;
+            }
             eng.run(&msg)
         };
+        let eval_json = res.evaluation.as_ref().map(|e| e.to_json()).unwrap_or(JsonValue::Null);
         let resp = json_obj([
             ("final_answer", JsonValue::String(res.final_answer)),
             ("route", JsonValue::String(res.route.route.as_str().into())),
@@ -455,6 +486,7 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             ("ttft_ms", JsonValue::Number(res.ttft_ms)),
             ("latency_ms", JsonValue::Number(res.latency_ms)),
             ("tokens_per_sec", JsonValue::Number(res.tokens_per_sec)),
+            ("evaluation", eval_json),
         ]);
         write_http(&mut stream, 200, "application/json; charset=utf-8", resp.to_json_string().as_bytes());
         return;
@@ -476,6 +508,9 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             }
             if let Some(on) = req_json.get("allow_online").and_then(|v| v.as_bool()) {
                 eng.set_online(on);
+            }
+            if let Some(ev_on) = req_json.get("evaluation_enabled").and_then(|v| v.as_bool()) {
+                eng.evaluator_config.enabled = ev_on;
             }
             let pre_route = eng.router.classify_with_mode(&msg, &eng.thinking_mode);
             let route_ev = json_obj([
@@ -508,6 +543,12 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             };
 
             let res = eng.run_with_events(&msg, "web", Some(&mut confirm_cb), Some(&mut token_cb), Some(&mut step_cb));
+            let eval_json = res.evaluation.as_ref().map(|e| e.to_json()).unwrap_or(JsonValue::Null);
+            let eval_ev = json_obj([
+                ("type", JsonValue::String("eval".into())),
+                ("evaluation", eval_json.clone()),
+            ]);
+            let _ = tx.send(Some(format!("data: {}\n\n", eval_ev.to_json_string())));
             let done_ev = json_obj([
                 ("type", JsonValue::String("done".into())),
                 ("final_answer", JsonValue::String(res.final_answer)),
@@ -518,6 +559,7 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                 ("ttft_ms", JsonValue::Number(res.ttft_ms)),
                 ("latency_ms", JsonValue::Number(res.latency_ms)),
                 ("tokens_per_sec", JsonValue::Number(res.tokens_per_sec)),
+                ("evaluation", eval_json),
             ]);
             let _ = tx.send(Some(format!("data: {}\n\n", done_ev.to_json_string())));
             let _ = tx.send(None);
@@ -827,6 +869,7 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         return;
     }
 
+    #[cfg(feature = "backend-native")]
     if method == "GET" && path == "/api/native/models" {
         let data_dir = {
             let eng = state.engine.lock().unwrap();
@@ -856,6 +899,7 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         return;
     }
 
+    #[cfg(feature = "backend-native")]
     if method == "POST" && path == "/api/native/import" {
         let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
         let raw_path = req_json.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -879,6 +923,7 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         return;
     }
 
+    #[cfg(feature = "backend-native")]
     if method == "POST" && path == "/api/native/optimize" {
         let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
         let raw_path = req_json.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -915,6 +960,7 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         return;
     }
 
+    #[cfg(feature = "backend-native")]
     if method == "POST" && path == "/api/native/convert" {
         let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
         let raw_path = req_json.get("path").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -1136,3 +1182,7 @@ fn write_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u
     let _ = stream.write_all(hdr.as_bytes());
     let _ = stream.write_all(body);
 }
+}
+
+#[cfg(feature = "http-ui")]
+pub use ui_server::*;

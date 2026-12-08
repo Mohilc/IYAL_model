@@ -17,7 +17,7 @@ if [ ! -d "$HOME/llama.cpp" ]; then
   cmake --build "$HOME/llama.cpp/build" -j"$(nproc)" --target llama-server
 fi
 
-cargo build --release --manifest-path rust/Cargo.toml
+cargo build --profile release-compact --no-default-features --features profile-mobile,http-ui --manifest-path rust/Cargo.toml
 
 echo "Run pure-Rust IYAL with LAN phone access:"
-echo "  ./rust/target/release/iyal-rs --backend llama_server ui --host 0.0.0.0 --port 8765"
+echo "  ./rust/target/release-compact/iyal-rs --backend llama_server ui --host 0.0.0.0 --port 8765"

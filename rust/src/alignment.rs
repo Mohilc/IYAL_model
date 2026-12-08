@@ -13,6 +13,7 @@ use crate::json::{json_obj, parse_json, JsonValue};
 use crate::math::{current_unix_secs, format_unix_datetime};
 use crate::prompts::SINGLE_CONTEXT_MASTER_PROMPT;
 use crate::schema::parse_agent_turn;
+#[cfg(feature = "trainer-cli")]
 use crate::trainer::{generate_datasets_with_extra, train_and_evaluate};
 
 #[derive(Debug, Clone)]
@@ -279,15 +280,23 @@ impl AlignmentPipeline {
             }
         }
 
-        let ds_stats = generate_datasets_with_extra(dataset_dir, &extra_sft, &extra_dpo, &extra_rtr)?;
-        let router_report = train_and_evaluate(dataset_dir, weights_json_out, weights_bin_out, report_out)?;
-        Ok(json_obj([
-            ("status", JsonValue::String("realigned".into())),
-            ("curated_sft", JsonValue::Number(extra_sft.len() as f64)),
-            ("curated_dpo", JsonValue::Number(extra_dpo.len() as f64)),
-            ("curated_router", JsonValue::Number(extra_rtr.len() as f64)),
-            ("dataset_stats", ds_stats),
-            ("router_report", router_report),
-        ]))
+        #[cfg(feature = "trainer-cli")]
+        {
+            let ds_stats = generate_datasets_with_extra(dataset_dir, &extra_sft, &extra_dpo, &extra_rtr)?;
+            let router_report = train_and_evaluate(dataset_dir, weights_json_out, weights_bin_out, report_out)?;
+            Ok(json_obj([
+                ("status", JsonValue::String("realigned".into())),
+                ("curated_sft", JsonValue::Number(extra_sft.len() as f64)),
+                ("curated_dpo", JsonValue::Number(extra_dpo.len() as f64)),
+                ("curated_router", JsonValue::Number(extra_rtr.len() as f64)),
+                ("dataset_stats", ds_stats),
+                ("router_report", router_report),
+            ]))
+        }
+        #[cfg(not(feature = "trainer-cli"))]
+        {
+            let _ = (dataset_dir, weights_json_out, weights_bin_out, report_out, extra_sft, extra_dpo, extra_rtr);
+            Err("Router curation & retraining requires `trainer-cli` (rebuild with `--features profile-workstation`).".into())
+        }
     }
 }

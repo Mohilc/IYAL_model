@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
+#[cfg(feature = "esp32-http")]
 use crate::http::{http_post_json, is_local_lan_host, parse_http_url};
 use crate::json::{json_obj, parse_json, JsonValue};
 
@@ -197,16 +198,28 @@ impl Esp32Bridge {
                 ("tool", JsonValue::String("esp32_write".into())),
                 ("args", json_obj([
                     ("node", JsonValue::String(node.into())),
-                    ("pin_or_device", JsonValue::String(target)),
+                    ("pin_or_device", JsonValue::String(target.clone())),
                     ("value", JsonValue::Number(val_num)),
                 ])),
             ]);
-            return self.dispatch_http(&cfg, &payload, None);
+            let ack = self.dispatch_http(&cfg, &payload, None);
+            if ack.get("error").is_some() || ack.get("value").is_some() {
+                return ack;
+            }
+            // Firmware may acknowledge a successful write without echoing the value; record the
+            // acknowledged request value (never a substituted zero).
+            return json_obj([
+                ("status", JsonValue::String(ack.get("status").and_then(|v| v.as_str()).unwrap_or("ok").into())),
+                ("node", JsonValue::String(node.into())),
+                ("target", JsonValue::String(target)),
+                ("value", JsonValue::Number(val_num)),
+            ]);
         }
 
         json_obj([("error", JsonValue::String(format!("Unsupported transport '{}'", cfg.transport)))])
     }
 
+    #[cfg(feature = "esp32-http")]
     fn dispatch_http(&self, cfg: &Esp32NodeConfig, payload: &JsonValue, read_target: Option<&str>) -> JsonValue {
         let Ok((host, _, _)) = parse_http_url(&cfg.endpoint) else {
             return json_obj([("error", JsonValue::String("Invalid ESP32 endpoint URL".into()))]);
@@ -236,5 +249,10 @@ impl Esp32Bridge {
             Ok((code, body)) => json_obj([("error", JsonValue::String(format!("HTTP {code}: {body}")))]),
             Err(e) => json_obj([("error", JsonValue::String(e))]),
         }
+    }
+
+    #[cfg(not(feature = "esp32-http"))]
+    fn dispatch_http(&self, _cfg: &Esp32NodeConfig, _payload: &JsonValue, _read_target: Option<&str>) -> JsonValue {
+        json_obj([("error", JsonValue::String("ESP32 HTTP transport disabled in this build profile".into()))])
     }
 }

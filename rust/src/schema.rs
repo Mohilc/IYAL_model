@@ -2,6 +2,7 @@
 
 use crate::json::{json_obj, parse_first_json_object, parse_json, JsonValue};
 
+#[allow(dead_code)]
 pub const AGENT_GBNF_GRAMMAR: &str = r#"root   ::= ws (tool-call | final-answer) ws
 tool-call ::= "{" ws "\"tool\"" ws ":" ws string ws "," ws "\"args\"" ws ":" ws object ws "}"
 final-answer ::= "{" ws "\"final\"" ws ":" ws string ws "}"

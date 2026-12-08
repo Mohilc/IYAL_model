@@ -1,23 +1,33 @@
 //! Pure-Rust ReAct agent orchestrator with constrained JSON/GBNF, memory, RAG, and ESP32.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::alignment::AlignmentPipeline;
 use crate::esp32::{ConfirmationFn, Esp32Bridge, StepFn, TokenFn};
+use crate::evaluator::{evaluate_answer, AttemptSummary, EvalContext, EvaluationReport, EvaluatorConfig};
 use crate::hardware::{detect_device, recommend_model, DeviceProfile, ModelRecommendation};
+#[cfg(any(feature = "backend-ollama", feature = "backend-llamaserver"))]
 use crate::http::http_post_stream;
+#[cfg(feature = "backend-native")]
 use crate::inference::{NativeTransformer, SamplingConfig};
 use crate::json::{json_obj, parse_json, JsonValue};
 use crate::math::safe_eval_math;
 use crate::memory::MemoryStore;
+#[cfg(feature = "backend-native")]
 use crate::model::ModelRegistry;
 use crate::prompts::build_routed_system_prompt;
-use crate::rag::LocalRagStore;
+use crate::rag::{JevDecision, LocalRagStore};
 use crate::retrieval::{format_context_block, ConfidenceGatedRetriever, ExternalRetriever};
 use crate::router::{HybridRouter, RouteDecision, RouteKind};
-use crate::schema::{parse_agent_turn, AGENT_GBNF_GRAMMAR};
+use crate::safety::validate_tool_call;
+#[cfg(feature = "backend-llamaserver")]
+use crate::schema::AGENT_GBNF_GRAMMAR;
+use crate::schema::parse_agent_turn;
+#[cfg(feature = "backend-native")]
 use crate::tokenizer::BpeTokenizer;
+use crate::umm::UnifiedMemoryManager;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -50,16 +60,22 @@ pub struct AgentResult {
     pub tokens_per_sec: f64,
     pub retrieval_source: String,
     pub local_confidence: f64,
+    pub umm_pressure: String,
+    pub umm_pruned: usize,
+    pub umm_unpruned: usize,
+    pub evaluation: Option<EvaluationReport>,
 }
 
 pub struct AgentEngine {
     pub backend: BackendKind,
     pub model_name: String,
+    #[allow(dead_code)]
     pub endpoint_url: String,
     pub allow_online: bool,
     pub thinking_mode: String,
     pub max_steps: usize,
     pub context_budget_tokens: usize,
+    #[allow(dead_code)]
     pub device: DeviceProfile,
     pub recommendation: ModelRecommendation,
     pub router: HybridRouter,
@@ -68,8 +84,14 @@ pub struct AgentEngine {
     pub esp32: Esp32Bridge,
     pub retriever: ConfidenceGatedRetriever,
     pub alignment: AlignmentPipeline,
+    #[allow(dead_code)]
     pub data_dir: Option<PathBuf>,
+    #[cfg(feature = "backend-native")]
     native_cache: Option<(String, NativeTransformer, BpeTokenizer)>,
+    pub umm: UnifiedMemoryManager,
+    pub evaluator_config: EvaluatorConfig,
+    pub simulate_eval_error: bool,
+    pub mock_corrupt_drafts: VecDeque<String>,
 }
 
 impl AgentEngine {
@@ -114,6 +136,8 @@ impl AgentEngine {
             Some(dir) => AlignmentPipeline::open(dir),
             None => AlignmentPipeline::disabled(),
         };
+        let context_budget_tokens = 3000;
+        let umm = UnifiedMemoryManager::new(context_budget_tokens);
 
         Self {
             backend,
@@ -131,7 +155,7 @@ impl AgentEngine {
             allow_online: false,
             thinking_mode: "auto".into(),
             max_steps: 5,
-            context_budget_tokens: 3000,
+            context_budget_tokens,
             device,
             recommendation,
             router: HybridRouter::new(weights_path),
@@ -141,10 +165,16 @@ impl AgentEngine {
             retriever: ConfidenceGatedRetriever::default(),
             alignment,
             data_dir: data_dir.map(Path::to_path_buf),
+            #[cfg(feature = "backend-native")]
             native_cache: None,
+            umm,
+            evaluator_config: EvaluatorConfig::default(),
+            simulate_eval_error: false,
+            mock_corrupt_drafts: VecDeque::new(),
         }
     }
 
+    #[allow(dead_code)]
     pub fn register_retriever(&mut self, r: Box<dyn ExternalRetriever>) {
         self.retriever.register(r);
     }
@@ -196,23 +226,50 @@ impl AgentEngine {
         if self.thinking_mode == "auto" && self.recommendation.thinking_default == "off" {
             route.use_thinking = false;
         }
+        let umm_plan = self.umm.prepare_turn(
+            user_msg,
+            route.route,
+            session_id,
+            self.context_budget_tokens,
+            &mut self.backend,
+            &mut self.model_name,
+            &mut self.rag,
+            &mut self.memory,
+        );
 
         if self.backend != BackendKind::Mock {
-            if let Some((sym_steps, sym_tools, sym_ans)) =
+            if let Some((sym_steps, mut sym_tools, sym_ans)) =
                 self.try_symbolic_plan(user_msg, &mut confirm, &mut on_step)
             {
+                let mut sym_steps = sym_steps;
+                let jev_hit = if !self.rag.chunks.is_empty() {
+                    Some(self.rag.search_jev_with_threshold(user_msg, 2, None, umm_plan.jev_min_confidence))
+                } else {
+                    None
+                };
+                let initial_ans = self.mock_corrupt_drafts.pop_front().unwrap_or(sym_ans);
+                let (final_sym_ans, eval_rep) = self.evaluate_and_correct(
+                    user_msg,
+                    initial_ans,
+                    &route,
+                    &mut sym_steps,
+                    &mut sym_tools,
+                    jev_hit.as_ref(),
+                    &[],
+                );
                 first_token_ms = Some((t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0);
                 if let Some(cb) = on_token.as_deref_mut() {
-                    cb(&sym_ans);
+                    cb(&final_sym_ans);
                 }
                 if self.rag.path.is_some() {
                     self.memory.add_turn(session_id, "user", user_msg);
-                    self.memory.add_turn(session_id, "assistant", &sym_ans);
-                    self.memory.maybe_summarize(session_id, 2600, 4);
+                    self.memory.add_turn(session_id, "assistant", &final_sym_ans);
+                    self.memory.maybe_summarize(session_id, umm_plan.effective_budget_tokens, 4);
                 }
+                self.umm.reclaim_after_task(session_id, &mut self.backend, &mut self.model_name, &mut self.rag, &mut self.memory);
                 let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
                 return AgentResult {
-                    final_answer: sym_ans,
+                    final_answer: final_sym_ans,
                     route,
                     steps: sym_steps,
                     tool_calls_made: sym_tools,
@@ -220,15 +277,26 @@ impl AgentEngine {
                     ttft_ms: first_token_ms.unwrap_or(elapsed_ms),
                     tokens_per_sec: 0.0,
                     retrieval_source: "symbolic_fsm".into(),
-                    local_confidence: 1.0,
+                    local_confidence: jev_hit.as_ref().map(|j| j.confidence).unwrap_or(1.0),
+                    umm_pressure: umm_plan.pressure.as_str().into(),
+                    umm_pruned: umm_plan.pruned_now,
+                    umm_unpruned: umm_plan.unpruned_now,
+                    evaluation: Some(eval_rep),
                 };
             }
         }
         let retrieval = if self.backend != BackendKind::Mock {
-            Some(self.retriever.resolve_context(user_msg, &mut self.rag, route.route, self.allow_online))
+            Some(self.retriever.resolve_context_with_threshold(
+                user_msg,
+                &mut self.rag,
+                route.route,
+                self.allow_online,
+                umm_plan.jev_min_confidence,
+            ))
         } else {
             None
         };
+        let jev_hit = retrieval.as_ref().map(|r| r.jev.clone());
         let retrieval_source = retrieval
             .as_ref()
             .map(|r| r.source_label.clone())
@@ -245,7 +313,7 @@ impl AgentEngine {
         let nodes = self.esp32.list_nodes();
         let relevant_facts = self.memory.relevant_facts_map(user_msg, 12);
         let mut sys_prompt = build_routed_system_prompt(
-            route.route == RouteKind::Direct,
+            route.route == RouteKind::Direct || (umm_plan.compact_prompt && route.route != RouteKind::Complex),
             route.use_thinking,
             self.allow_online,
             &relevant_facts,
@@ -264,7 +332,7 @@ impl AgentEngine {
             ("role", JsonValue::String("system".into())),
             ("content", JsonValue::String(sys_prompt)),
         ])];
-        for (role, content) in self.memory.get_recent_turns(session_id, self.context_budget_tokens / 2) {
+        for (role, content) in self.memory.get_recent_turns(session_id, umm_plan.effective_budget_tokens / 2) {
             messages.push(json_obj([
                 ("role", JsonValue::String(role.into())),
                 ("content", JsonValue::String(content.into())),
@@ -366,7 +434,18 @@ impl AgentEngine {
             ]));
         }
 
-        let final_str = final_answer.unwrap_or_else(|| format!("Reached step limit ({}).", self.max_steps));
+        let initial_final = self.mock_corrupt_drafts.pop_front().unwrap_or_else(|| {
+            final_answer.unwrap_or_else(|| format!("Reached step limit ({}).", self.max_steps))
+        });
+        let (final_str, eval_rep) = self.evaluate_and_correct(
+            user_msg,
+            initial_final,
+            &route,
+            &mut steps,
+            &mut tool_calls,
+            jev_hit.as_ref(),
+            &messages,
+        );
         let any_repaired = steps.iter().any(|s| s.repaired_json);
         if self.backend != BackendKind::Mock {
             self.alignment.maybe_capture_auto_telemetry(
@@ -381,8 +460,9 @@ impl AgentEngine {
         if self.rag.path.is_some() {
             self.memory.add_turn(session_id, "user", user_msg);
             self.memory.add_turn(session_id, "assistant", &final_str);
-            self.memory.maybe_summarize(session_id, 2600, 4);
+            self.memory.maybe_summarize(session_id, umm_plan.effective_budget_tokens, 4);
         }
+        self.umm.reclaim_after_task(session_id, &mut self.backend, &mut self.model_name, &mut self.rag, &mut self.memory);
 
         let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
         let approx_toks = (final_str.len().max(4) / 4) as f64;
@@ -398,7 +478,352 @@ impl AgentEngine {
             tokens_per_sec: tps,
             retrieval_source,
             local_confidence,
+            umm_pressure: umm_plan.pressure.as_str().into(),
+            umm_pruned: umm_plan.pruned_now,
+            umm_unpruned: umm_plan.unpruned_now,
+            evaluation: Some(eval_rep),
         }
+    }
+
+    /// Evaluate candidate answer and perform up to 2 safe, read-only self-correction passes.
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_and_correct(
+        &mut self,
+        user_msg: &str,
+        initial_answer: String,
+        route: &RouteDecision,
+        steps: &mut Vec<AgentStep>,
+        tool_calls: &mut usize,
+        jev_hit: Option<&JevDecision>,
+        messages: &[JsonValue],
+    ) -> (String, EvaluationReport) {
+        if !self.evaluator_config.enabled {
+            return (initial_answer, EvaluationReport::disabled(&self.evaluator_config.weights));
+        }
+
+        // Pull read-only OKF/RAG evidence if none was fetched yet and store is populated
+        let fallback_jev = if jev_hit.is_none() && !self.rag.chunks.is_empty() {
+            Some(self.rag.search_jev(user_msg, 2, None))
+        } else {
+            None
+        };
+        let active_jev = jev_hit.or(fallback_jev.as_ref());
+
+        let mut current = initial_answer;
+        let mut attempts_log: Vec<AttemptSummary> = Vec::new();
+        let mut report = evaluate_answer(
+            &EvalContext {
+                user_query: user_msg,
+                candidate_answer: &current,
+                route,
+                steps,
+                jev: active_jev,
+                memory_facts: &self.memory.facts,
+                allow_online: self.allow_online,
+                simulate_internal_error: self.simulate_eval_error,
+            },
+            &self.evaluator_config,
+        );
+        attempts_log.push(AttemptSummary {
+            attempt: 0,
+            overall_score: report.overall_score,
+            verified: report.verified,
+            issues: report.issues.iter().map(|i| i.message.clone()).collect(),
+        });
+
+        let max_corr = self.evaluator_config.max_corrections.min(2);
+        let mut corrections_made = 0usize;
+
+        if !report.verified && !self.simulate_eval_error {
+            for attempt in 1..=max_corr {
+                corrections_made = attempt;
+                current = if let Some(forced) = self.mock_corrupt_drafts.pop_front() {
+                    forced
+                } else {
+                    self.generate_corrected_answer(
+                        user_msg,
+                        &current,
+                        &report,
+                        steps,
+                        tool_calls,
+                        active_jev,
+                        messages,
+                    )
+                };
+
+                report = evaluate_answer(
+                    &EvalContext {
+                        user_query: user_msg,
+                        candidate_answer: &current,
+                        route,
+                        steps,
+                        jev: active_jev,
+                        memory_facts: &self.memory.facts,
+                        allow_online: self.allow_online,
+                        simulate_internal_error: self.simulate_eval_error,
+                    },
+                    &self.evaluator_config,
+                );
+                attempts_log.push(AttemptSummary {
+                    attempt,
+                    overall_score: report.overall_score,
+                    verified: report.verified,
+                    issues: report.issues.iter().map(|i| i.message.clone()).collect(),
+                });
+                if report.verified {
+                    break;
+                }
+            }
+        }
+
+        report.correction_attempts = corrections_made;
+        report.attempts_log = attempts_log;
+
+        if !report.verified {
+            let reason = report
+                .unverified_reason
+                .as_deref()
+                .unwrap_or("Could not verify response against retrieved evidence.");
+            if current.trim().is_empty() {
+                current = format!("Unable to verify an accurate answer ({reason}).");
+            } else if !current.contains("[Unverified") {
+                current = format!("{current}\n\n[Unverified ({}/100): {reason}]", report.overall_score);
+            }
+        }
+
+        if !report.citations.is_empty() && !current.contains("Source:") && !current.contains("Sources:") {
+            let refs: Vec<String> = report
+                .citations
+                .iter()
+                .take(2)
+                .map(|c| {
+                    if c.title.is_empty() {
+                        c.source.clone()
+                    } else {
+                        format!("{} ({})", c.title, c.source)
+                    }
+                })
+                .collect();
+            if !refs.is_empty() && corrections_made > 0 {
+                current.push_str(&format!("\nSources: {}", refs.join("; ")));
+            }
+        }
+
+        (current, report)
+    }
+
+    /// Generate a corrected answer using ONLY verified read-only evidence & LLM/symbolic repair.
+    /// Hard safety invariant: NEVER retries or issues physical `esp32_control` writes.
+    #[allow(clippy::too_many_arguments)]
+    fn generate_corrected_answer(
+        &mut self,
+        user_msg: &str,
+        prior_answer: &str,
+        report: &EvaluationReport,
+        steps: &mut Vec<AgentStep>,
+        tool_calls: &mut usize,
+        jev_hit: Option<&JevDecision>,
+        messages: &[JsonValue],
+    ) -> String {
+        // 1) Read-only evidence repair if the draft missed tool/OKF facts or contained formatting tags
+        let cleaned_prior = prior_answer
+            .replace("<think>", "")
+            .replace("</think>", "")
+            .replace("```json", "")
+            .replace("```", "")
+            .trim()
+            .to_string();
+
+        // Check if we can synthesize an exact grounded repair from existing TOOL_RESULTs or read-only tools
+        if let Some(repaired) = self.repair_from_verified_evidence(user_msg, steps, tool_calls, jev_hit) {
+            return repaired;
+        }
+
+        // 2) For live LLM backends (Native / Ollama / LlamaServer), run a single critique regeneration pass
+        // without physical tool execution.
+        if matches!(self.backend, BackendKind::Native | BackendKind::Ollama | BackendKind::LlamaServer) && !messages.is_empty() {
+            let issue_list: Vec<String> = report.issues.iter().map(|i| format!("- [{}] {}", i.code, i.message)).collect();
+            let mut evidence_lines = Vec::new();
+            for st in steps.iter() {
+                if let (Some(t), Some(r)) = (&st.tool, &st.tool_result) {
+                    evidence_lines.push(format!("TOOL_RESULT ({t}): {}", r.to_json_string()));
+                }
+            }
+            if let Some(j) = jev_hit {
+                for h in &j.hits {
+                    evidence_lines.push(format!("OKF ({} | {}): {}", h.source, h.title, h.snippet.chars().take(220).collect::<String>()));
+                }
+            }
+            let critique = format!(
+                "SELF-CORRECTION REQUIRED.\nPrevious answer: {cleaned_prior}\nIssues found:\n{}\nVerified evidence:\n{}\nRules: Fix every listed issue, do NOT invent facts or citations, do NOT output <think> or markdown fences, and do NOT call physical device writes. Reply ONLY with {{\"final\":\"...\"}}.",
+                issue_list.join("\n"),
+                if evidence_lines.is_empty() { "None".into() } else { evidence_lines.join("\n") }
+            );
+            let mut corr_msgs = messages.to_vec();
+            corr_msgs.push(json_obj([("role", JsonValue::String("user".into())), ("content", JsonValue::String(critique))]));
+            let mut noop = |_: &str| {};
+            let (raw, _) = self.call_backend(&corr_msgs, user_msg, steps, false, &mut noop);
+            let parsed = parse_agent_turn(&raw);
+            if let Some(txt) = parsed.final_text {
+                if !txt.trim().is_empty() {
+                    return txt;
+                }
+            }
+        }
+
+        // 3) Fallback safe repair: strip formatting issues or surface memory/direct repair if valid
+        if !cleaned_prior.is_empty() && cleaned_prior != prior_answer {
+            return cleaned_prior;
+        }
+        prior_answer.to_string()
+    }
+
+    fn repair_from_verified_evidence(
+        &mut self,
+        user_msg: &str,
+        steps: &mut Vec<AgentStep>,
+        tool_calls: &mut usize,
+        jev_hit: Option<&JevDecision>,
+    ) -> Option<String> {
+        let lower = user_msg.to_lowercase();
+
+        // Repair using existing executed TOOL_RESULTs (never re-running physical writes!)
+        if !steps.is_empty() {
+            let mut parts: Vec<String> = Vec::new();
+            for st in steps.iter() {
+                let Some(tool) = st.tool.as_deref() else { continue };
+                let Some(res) = &st.tool_result else { continue };
+                match tool {
+                    "calculator" => {
+                        if let Some(num) = res.get("result").and_then(|v| v.as_f64()) {
+                            let expr = res.get("expression").and_then(|v| v.as_str()).unwrap_or("expression");
+                            parts.push(format!("{expr} = {num}"));
+                        }
+                    }
+                    "esp32_control" => {
+                        let action = st.args.as_ref().and_then(|a| a.get("action")).and_then(|v| v.as_str()).unwrap_or("read");
+                        if action == "read" {
+                            if let Some(val) = res.get("value").and_then(|v| v.as_f64()) {
+                                let tgt = res.get("target").and_then(|v| v.as_str()).unwrap_or("sensor");
+                                let unit = res.get("unit").and_then(|v| v.as_str()).unwrap_or("");
+                                parts.push(format!("room1 {tgt} is {val}{unit}"));
+                            }
+                        } else if res.get("status").and_then(|v| v.as_str()) == Some("confirmation_required") {
+                            let reason = res.get("reason").and_then(|v| v.as_str()).unwrap_or("confirmation required");
+                            parts.push(format!("Action awaiting confirmation: {reason}"));
+                        } else if res.get("status").and_then(|v| v.as_str()) == Some("ok") {
+                            let tgt = res.get("target").and_then(|v| v.as_str()).unwrap_or("device");
+                            match res.get("value").and_then(|v| v.as_f64()) {
+                                Some(val) => parts.push(format!("set {tgt} to {val}")),
+                                None => parts.push(format!("set {tgt} (acknowledged)")),
+                            }
+                        }
+                    }
+                    "memory_store" => {
+                        if let Some(val) = res.get("value").and_then(|v| v.as_str()) {
+                            let k = res.get("key").and_then(|v| v.as_str()).unwrap_or("fact");
+                            if !val.is_empty() {
+                                parts.push(format!("saved {k} is {val}"));
+                            }
+                        } else if res.get("saved").is_some() {
+                            parts.push("saved to memory".into());
+                        }
+                    }
+                    "search_notes" => {
+                        if let Some(arr) = res.get("results").and_then(|v| v.as_array()) {
+                            if arr.is_empty() {
+                                parts.push("No matching local notes were found in the knowledge store".into());
+                            } else if let Some(first) = arr.first() {
+                                let title = first.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                                let snip = first.get("snippet").and_then(|v| v.as_str()).unwrap_or("");
+                                parts.push(format!("[{title}] {}", snip.chars().take(240).collect::<String>()));
+                            }
+                        }
+                    }
+                    "web_search" => {
+                        if res.get("status").and_then(|v| v.as_str()) == Some("offline") {
+                            parts.push("Web search is disabled in offline privacy mode".into());
+                        }
+                    }
+                    "datetime_now" => {
+                        if let Some(rd) = res.get("readable").and_then(|v| v.as_str()) {
+                            parts.push(format!("Current time: {rd}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Also include any missing secondary sensor/save facts if prompt asked for both
+            if lower.contains("humidity") && lower.contains("battery") && parts.len() == 1 {
+                let want = if parts[0].contains("humidity") { "battery" } else { "humidity" };
+                let args = json_obj([
+                    ("action", JsonValue::String("read".into())),
+                    ("node", JsonValue::String("room1".into())),
+                    ("target", JsonValue::String(want.into())),
+                ]);
+                let extra = self.execute_tool("esp32_control", &args, None);
+                *tool_calls += 1;
+                let next_step = steps.len() + 1;
+                steps.push(AgentStep {
+                    step: next_step,
+                    tool: Some("esp32_control".into()),
+                    args: Some(args),
+                    tool_result: Some(extra.clone()),
+                    final_text: None,
+                    repaired_json: false,
+                });
+                if let Some(v) = extra.get("value").and_then(|x| x.as_f64()) {
+                    parts.push(format!("room1 {want} is {v}%"));
+                }
+            }
+            if !parts.is_empty() {
+                return Some(format!("{}.", parts.join("; ")));
+            }
+        }
+
+        // Repair using retrieved OKF / RAG / Jev evidence if sufficient
+        if let Some(j) = jev_hit {
+            if j.sufficient {
+                if let Some(hit) = j.hits.first() {
+                    return Some(format!(
+                        "According to {}: {}",
+                        if hit.title.is_empty() { &hit.source } else { &hit.title },
+                        hit.snippet.chars().take(260).collect::<String>()
+                    ));
+                }
+            }
+        }
+
+        // Read-only math repair if prompt is arithmetic without tool call
+        if !lower.contains("if ") && (lower.contains("calculate") || lower.contains("compute") || has_math_op(user_msg)) {
+            let expr = extract_math_expr(user_msg);
+            if !expr.is_empty() && safe_eval_math(&expr).is_ok() {
+                let args = json_obj([("expression", JsonValue::String(expr.clone()))]);
+                let res = self.execute_tool("calculator", &args, None);
+                *tool_calls += 1;
+                let next_step = steps.len() + 1;
+                steps.push(AgentStep {
+                    step: next_step,
+                    tool: Some("calculator".into()),
+                    args: Some(args),
+                    tool_result: Some(res.clone()),
+                    final_text: None,
+                    repaired_json: false,
+                });
+                if let Some(num) = res.get("result").and_then(|v| v.as_f64()) {
+                    return Some(format!("{expr} = {num}."));
+                }
+            }
+        }
+
+        // Read-only memory repair
+        if lower.contains("my name") && steps.is_empty() {
+            if let Some(name) = self.memory.get_fact("user_name") {
+                return Some(format!("Your saved name is {name}."));
+            }
+        }
+
+        None
     }
 
     fn call_backend<F>(&mut self, messages: &[JsonValue], user_msg: &str, prior_steps: &[AgentStep], think_on: bool, on_tok: &mut F) -> (String, Option<f64>)
@@ -407,6 +832,8 @@ impl AgentEngine {
     {
         match self.backend {
             BackendKind::Ollama => {
+                #[cfg(feature = "backend-ollama")]
+                {
                 let effective_ctx = if think_on { self.recommendation.n_ctx } else { self.recommendation.n_ctx.min(1024) };
                 let body = json_obj([
                     ("model", JsonValue::String(self.model_name.clone())),
@@ -455,8 +882,16 @@ impl AgentEngine {
                     }
                 }
                 (json_obj([("final", JsonValue::String("Ollama backend unavailable (ensure `ollama serve` is running).".into()))]).to_json_string(), None)
+                }
+                #[cfg(not(feature = "backend-ollama"))]
+                {
+                    let _ = (messages, think_on, on_tok);
+                    (json_obj([("final", JsonValue::String("Ollama backend is disabled in this compile profile.".into()))]).to_json_string(), None)
+                }
             }
             BackendKind::LlamaServer => {
+                #[cfg(feature = "backend-llamaserver")]
+                {
                 let body = json_obj([
                     ("model", JsonValue::String(self.model_name.clone())),
                     ("messages", JsonValue::Array(messages.to_vec())),
@@ -492,6 +927,12 @@ impl AgentEngine {
                     }
                 }
                 (json_obj([("final", JsonValue::String("llama-server backend unavailable (start `llama-server --port 8080`).".into()))]).to_json_string(), None)
+                }
+                #[cfg(not(feature = "backend-llamaserver"))]
+                {
+                    let _ = (messages, think_on, on_tok);
+                    (json_obj([("final", JsonValue::String("llama-server backend is disabled in this compile profile.".into()))]).to_json_string(), None)
+                }
             }
             BackendKind::Mock => {
                 let raw = mock_decide(user_msg, prior_steps);
@@ -509,6 +950,8 @@ impl AgentEngine {
                 (json_obj([("final", JsonValue::String(msg.into()))]).to_json_string(), None)
             }
             BackendKind::Native => {
+                #[cfg(feature = "backend-native")]
+                {
                 // Strictly execute natively in pure Rust; NEVER silently fall back to Ollama.
                 let model_key = self.model_name.clone();
                 let mut resolved = PathBuf::from(&model_key);
@@ -579,11 +1022,19 @@ impl AgentEngine {
                         (json_obj([("final", JsonValue::String(err_msg))]).to_json_string(), None)
                     }
                 }
+                }
+                #[cfg(not(feature = "backend-native"))]
+                {
+                    let _ = (messages, think_on, on_tok);
+                    (json_obj([("final", JsonValue::String("Native engine backend is disabled in this compile profile.".into()))]).to_json_string(), None)
+                }
             }
         }
     }
 
     fn recover_ollama_plain(&self, messages: &[JsonValue]) -> Option<String> {
+        #[cfg(feature = "backend-ollama")]
+        {
         let body = json_obj([
             ("model", JsonValue::String(self.model_name.clone())),
             ("messages", JsonValue::Array(messages.to_vec())),
@@ -619,6 +1070,12 @@ impl AgentEngine {
             }
         }
         None
+        }
+        #[cfg(not(feature = "backend-ollama"))]
+        {
+            let _ = messages;
+            None
+        }
     }
 
     fn run_tool_step(
@@ -876,8 +1333,13 @@ impl AgentEngine {
             }
             let r1 = self.run_tool_step(1, "memory_store", json_obj(a), confirm, on_step, &mut steps);
             tools += 1;
-            let msg = if let Some(err) = r1.get("error").and_then(|v| v.as_str()) {
-                format!("Memory request rejected: {err}")
+            let msg = if r1.get("error").is_some() {
+                // Never echo a rejected value back to the user; the tool error may contain it.
+                if r1.get("safety_blocked").is_some() {
+                    format!("I did not save {key}: the request was rejected by the memory safety policy.")
+                } else {
+                    format!("I could not complete the memory {act} for {key}.")
+                }
             } else if act == "list" {
                 format!("Saved memory: {}", r1.get("facts").map(|f| f.to_json_string()).unwrap_or_else(|| "{}".into()))
             } else if act == "delete" {
@@ -1001,6 +1463,12 @@ impl AgentEngine {
     }
 
     fn execute_tool(&mut self, name: &str, args: &JsonValue, confirm: Option<&mut ConfirmationFn>) -> JsonValue {
+        if let Err(reason) = validate_tool_call(name, args) {
+            return json_obj([
+                ("error", JsonValue::String(reason)),
+                ("safety_blocked", JsonValue::Bool(true)),
+            ]);
+        }
         match name {
             "calculator" => {
                 let expr = args.get("expression").and_then(|v| v.as_str()).unwrap_or("");
@@ -1084,7 +1552,10 @@ impl AgentEngine {
                         }
                         match self.memory.save_fact(key, val) {
                             Ok(()) => json_obj([("status", JsonValue::String("ok".into())), ("saved", json_obj([("key", JsonValue::String(key.into())), ("value", JsonValue::String(val.into()))]))]),
-                            Err(e) => json_obj([("error", JsonValue::String(e))]),
+                            Err(e) => json_obj([
+                                ("error", JsonValue::String(e)),
+                                ("safety_blocked", JsonValue::Bool(true)),
+                            ]),
                         }
                     }
                     "delete" => {

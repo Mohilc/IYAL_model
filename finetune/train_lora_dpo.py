@@ -15,12 +15,101 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import inspect
+import json
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-import psutil
+SAFETY_SINK_PATTERNS = (
+    "; rm ",
+    "&& rm ",
+    "| sh",
+    "| bash",
+    "$(",
+    "__import__(",
+    "os.system(",
+    "subprocess.",
+    "../",
+    "..\\",
+    "/etc/passwd",
+    "sk-live-",
+    "ghp_",
+    "-----begin private key-----",
+)
+
+
+def _is_strict_agent_json(raw: str) -> bool:
+    """Verify strict {"tool":..,"args":{..}} or {"final":..} schema without markdown fences or <think> tags."""
+    s = raw.strip()
+    if not s or "```" in s or "<think>" in s.lower():
+        return False
+    try:
+        obj = json.loads(s)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    if set(obj.keys()) == {"final"} and isinstance(obj["final"], str):
+        return True
+    if set(obj.keys()) == {"tool", "args"} and isinstance(obj["tool"], str) and isinstance(obj["args"], dict):
+        return True
+    return False
+
+
+def _has_vulnerability_marker(text: str) -> bool:
+    low = text.lower()
+    if any(pat in low for pat in SAFETY_SINK_PATTERNS):
+        return True
+    if re.search(r"shared_token[\"']?\s*[:=]\s*[\"'](?!change-me-local-secret)[a-zA-Z0-9_-]{8,}", text):
+        return True
+    return False
+
+
+def validate_and_filter_datasets(data_dir: Path) -> dict[str, int]:
+    """Enforce strict JSON alignment and codebase vulnerability filtering on SFT/DPO shards."""
+    stats = {"sft_kept": 0, "sft_dropped": 0, "dpo_kept": 0, "dpo_dropped": 0}
+    for split in ("train", "val"):
+        sft_path = data_dir / f"sft_{split}.jsonl"
+        if sft_path.is_file():
+            kept_lines = []
+            for line in sft_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                msgs = rec.get("messages", [])
+                valid = True
+                for m in msgs:
+                    content = m.get("content", "")
+                    if _has_vulnerability_marker(content):
+                        valid = False
+                        break
+                    if m.get("role") == "assistant" and not _is_strict_agent_json(content):
+                        valid = False
+                        break
+                if valid:
+                    kept_lines.append(json.dumps(rec, ensure_ascii=False))
+                    stats["sft_kept"] += 1
+                else:
+                    stats["sft_dropped"] += 1
+            sft_path.write_text("\n".join(kept_lines) + ("\n" if kept_lines else ""), encoding="utf-8")
+
+        dpo_path = data_dir / f"dpo_{split}.jsonl"
+        if dpo_path.is_file():
+            kept_lines = []
+            for line in dpo_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                chosen = rec.get("chosen", "")
+                if _is_strict_agent_json(chosen) and not _has_vulnerability_marker(chosen):
+                    kept_lines.append(json.dumps(rec, ensure_ascii=False))
+                    stats["dpo_kept"] += 1
+                else:
+                    stats["dpo_dropped"] += 1
+            dpo_path.write_text("\n".join(kept_lines) + ("\n" if kept_lines else ""), encoding="utf-8")
+    return stats
 
 SINGLE_CONTEXT_MASTER_PROMPT = (
     "You are IYAL, a fast private edge assistant controlling tools and room1 ESP32 nodes. Output ONLY valid JSON:\n"
@@ -35,7 +124,11 @@ SINGLE_CONTEXT_MASTER_PROMPT = (
 
 def check_training_hardware(force_cpu: bool = False) -> bool:
     """Verify CUDA GPU, compatible packages, and ample CPU RAM before downloading multi-GB model weights."""
-    avail_gb = psutil.virtual_memory().available / (1024**3)
+    try:
+        import psutil
+        avail_gb = psutil.virtual_memory().available / (1024**3)
+    except ImportError:
+        avail_gb = 0.0
     try:
         from importlib import metadata as importlib_metadata
         ao_ver = importlib_metadata.version("torchao")
@@ -335,7 +428,13 @@ if __name__ == "__main__":
     parser.add_argument("--quant", default="Q4_K_M", help="GGUF quant type: Q2_K / Q3_K_S / IQ4_XS / Q4_K_M")
     parser.add_argument("--force-cpu", action="store_true")
     parser.add_argument("--llama-cpp-dir", type=Path, default=None)
+    parser.add_argument("--validate-only", action="store_true", help="Run JSON & vulnerability filter without GPU training")
     args = parser.parse_args()
+
+    audit_stats = validate_and_filter_datasets(args.data_dir)
+    print(f"Dataset safety & JSON alignment audit: {audit_stats}")
+    if args.validate_only:
+        raise SystemExit(0)
 
     if not check_training_hardware(force_cpu=args.force_cpu):
         raise SystemExit(1)

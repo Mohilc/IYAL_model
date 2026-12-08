@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+#[cfg(feature = "backend-native")]
 use crate::model::gguf::GgmlType;
 
 static CPU_FEATURES_CACHE: OnceLock<CpuFeatures> = OnceLock::new();
@@ -337,6 +338,7 @@ pub fn matvec_f32(w: &[f32], x: &[f32], out: &mut [f32], rows: usize, cols: usiz
     });
 }
 
+#[cfg(feature = "backend-native")]
 pub fn matvec_quant_with_mode(
     gtype: GgmlType,
     raw_weights: &[u8],
@@ -397,6 +399,7 @@ pub fn matvec_quant_with_mode(
     Ok(())
 }
 
+#[cfg(feature = "backend-native")]
 pub fn matvec_quant(
     gtype: GgmlType,
     raw_weights: &[u8],

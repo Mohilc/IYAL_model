@@ -146,6 +146,28 @@
     }
     .meta-btn:hover { color: var(--accent); background: rgba(56, 189, 248, 0.1); }
 
+    /* Self-Evaluation Expandable Panel */
+    .eval-toggle {
+      font-size: 11px; font-family: var(--mono); padding: 2px 8px; border-radius: 999px;
+      border: 1px solid var(--border); background: rgba(15, 23, 42, 0.8); color: var(--muted);
+      cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    }
+    .eval-toggle.verified { color: var(--ok); border-color: rgba(34, 197, 94, 0.35); background: rgba(34, 197, 94, 0.08); }
+    .eval-toggle.unverified { color: var(--warn); border-color: rgba(245, 158, 11, 0.4); background: rgba(245, 158, 11, 0.1); }
+    .eval-panel {
+      display: none; width: 100%; margin-top: 6px; padding: 10px 12px; border-radius: 10px;
+      background: rgba(10, 16, 30, 0.9); border: 1px solid var(--border); font-size: 12px;
+    }
+    .eval-panel.open { display: block; }
+    .eval-row { display: flex; align-items: center; gap: 8px; margin: 4px 0; font-family: var(--mono); font-size: 11px; }
+    .eval-lbl { width: 145px; color: var(--muted); flex-shrink: 0; }
+    .eval-bar { flex: 1; height: 6px; border-radius: 999px; background: rgba(148, 163, 184, 0.16); overflow: hidden; }
+    .eval-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--ok)); }
+    .eval-fill.low { background: linear-gradient(90deg, var(--danger), var(--warn)); }
+    .eval-val { width: 34px; text-align: right; color: var(--text); }
+    .eval-sub { margin-top: 7px; padding-top: 7px; border-top: 1px solid rgba(148, 163, 184, 0.12); font-size: 11.5px; color: var(--muted); }
+    .eval-sub ul { margin: 4px 0 0 16px; padding: 0; }
+
     /* Quick Prompt Bar */
     .quick-bar {
       display: flex; gap: 7px; padding: 8px 20px; overflow-x: auto;
@@ -280,6 +302,10 @@
         <span class="small">Online Search</span>
         <button id="online-btn" class="secondary" type="button" style="padding:5px 10px;">OFFLINE</button>
       </div>
+      <div class="row" style="justify-content:space-between;margin-top:6px;">
+        <span class="small">Self-Evaluation</span>
+        <button id="eval-btn" class="secondary" type="button" style="padding:5px 10px;">ON</button>
+      </div>
     </div>
 
     <div class="card">
@@ -390,12 +416,14 @@
     const sendBtn = document.getElementById("send-btn");
     const stopBtn = document.getElementById("stop-btn");
     const onlineBtn = document.getElementById("online-btn");
+    const evalBtn = document.getElementById("eval-btn");
     const thinkSelect = document.getElementById("think-mode");
     const backendSelect = document.getElementById("backend-select");
     const modelInput = document.getElementById("model-input");
     const sidebar = document.getElementById("sidebar");
 
     let allowOnline = false;
+    let evalEnabled = true;
     let voiceEnabled = false;
     let pendingConfirmId = null;
     let activeAbort = null;
@@ -436,12 +464,117 @@
       msg.textContent = "Thinking...";
       const meta = document.createElement("div");
       meta.className = "msg-meta";
+      const evalPanel = document.createElement("div");
+      evalPanel.className = "eval-panel";
       wrap.appendChild(stepsBox);
       wrap.appendChild(msg);
       wrap.appendChild(meta);
+      wrap.appendChild(evalPanel);
       chatBox.appendChild(wrap);
       chatBox.scrollTop = chatBox.scrollHeight;
-      return { wrap, stepsBox, msg, meta };
+      return { wrap, stepsBox, msg, meta, evalPanel };
+    }
+
+    function renderEvalPanel(bubble, ev) {
+      if (!ev) return;
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "eval-toggle " + (!ev.enabled ? "" : (ev.verified ? "verified" : "unverified"));
+      if (!ev.enabled) {
+        toggle.textContent = "Eval: OFF";
+      } else {
+        const statusTxt = ev.verified ? "Verified" : "Unverified";
+        toggle.textContent = `Eval: ${ev.overall_score}/100 · ${statusTxt} · ${ev.correction_attempts || 0} fix(es) ▾`;
+      }
+      toggle.onclick = () => bubble.evalPanel.classList.toggle("open");
+      bubble.meta.appendChild(toggle);
+
+      const panel = bubble.evalPanel;
+      panel.innerHTML = "";
+      if (!ev.enabled) {
+        panel.innerHTML = '<div class="small">Self-evaluation is disabled in settings.</div>';
+        return;
+      }
+
+      const header = document.createElement("div");
+      header.className = "row";
+      header.style.justifyContent = "space-between";
+      header.style.marginBottom = "6px";
+      const stBadge = document.createElement("span");
+      stBadge.className = "pill " + (ev.verified ? "ok" : "warn");
+      stBadge.textContent = ev.verified ? `Verified (${ev.overall_score}/100)` : `Unverified (${ev.overall_score}/100)`;
+      const attSpan = document.createElement("span");
+      attSpan.className = "small";
+      attSpan.style.fontFamily = "var(--mono)";
+      attSpan.textContent = `Correction attempts: ${ev.correction_attempts || 0}/2`;
+      header.appendChild(stBadge);
+      header.appendChild(attSpan);
+      panel.appendChild(header);
+
+      if (ev.unverified_reason) {
+        const reasonEl = document.createElement("div");
+        reasonEl.className = "small";
+        reasonEl.style.color = "var(--warn)";
+        reasonEl.style.marginBottom = "6px";
+        reasonEl.textContent = "Reason: " + ev.unverified_reason;
+        panel.appendChild(reasonEl);
+      }
+
+      const dims = [
+        ["Relevance", ev.scores?.relevance ?? 0],
+        ["Factual Consistency", ev.scores?.factual_consistency ?? 0],
+        ["Completeness", ev.scores?.completeness ?? 0],
+        ["Evidence Support", ev.scores?.evidence_support ?? 0],
+        ["Instruction Compliance", ev.scores?.instruction_compliance ?? 0]
+      ];
+      for (const [label, val] of dims) {
+        const row = document.createElement("div");
+        row.className = "eval-row";
+        const lbl = document.createElement("span");
+        lbl.className = "eval-lbl";
+        lbl.textContent = label;
+        const bar = document.createElement("div");
+        bar.className = "eval-bar";
+        const fill = document.createElement("div");
+        fill.className = "eval-fill" + (val < 70 ? " low" : "");
+        fill.style.width = Math.max(0, Math.min(100, val)) + "%";
+        bar.appendChild(fill);
+        const num = document.createElement("span");
+        num.className = "eval-val";
+        num.textContent = String(val);
+        row.appendChild(lbl);
+        row.appendChild(bar);
+        row.appendChild(num);
+        panel.appendChild(row);
+      }
+
+      if (ev.attempts_log && ev.attempts_log.length) {
+        const sec = document.createElement("div");
+        sec.className = "eval-sub";
+        sec.innerHTML = "<strong>Attempts</strong>";
+        const ul = document.createElement("ul");
+        for (const a of ev.attempts_log) {
+          const li = document.createElement("li");
+          li.textContent = `#${a.attempt}: ${a.overall_score}/100 (${a.verified ? "verified" : "needs fix"})${a.issues?.length ? " — " + a.issues.join("; ") : ""}`;
+          ul.appendChild(li);
+        }
+        sec.appendChild(ul);
+        panel.appendChild(sec);
+      }
+
+      if (ev.citations && ev.citations.length) {
+        const sec = document.createElement("div");
+        sec.className = "eval-sub";
+        sec.innerHTML = "<strong>Verified Sources</strong>";
+        const ul = document.createElement("ul");
+        for (const c of ev.citations) {
+          const li = document.createElement("li");
+          li.textContent = `${c.title || c.source} [${c.source} · ${c.okf_type} · ${c.score}]`;
+          ul.appendChild(li);
+        }
+        sec.appendChild(ul);
+        panel.appendChild(sec);
+      }
     }
 
     function addUserBubble(text) {
@@ -470,6 +603,9 @@
 
       allowOnline = !!s.allow_online;
       onlineBtn.textContent = allowOnline ? "ONLINE" : "OFFLINE";
+      evalEnabled = s.evaluation_enabled !== false;
+      evalBtn.textContent = evalEnabled ? "ON" : "OFF";
+      evalBtn.className = evalEnabled ? "pill ok" : "secondary";
       const pPill = document.getElementById("privacy-pill");
       pPill.textContent = allowOnline ? "Online Enabled" : "Offline-First";
       pPill.className = "pill " + (allowOnline ? "warn" : "ok");
@@ -527,7 +663,8 @@
           body: JSON.stringify({
             message: text,
             thinking_mode: thinkSelect.value,
-            allow_online: allowOnline
+            allow_online: allowOnline,
+            evaluation_enabled: evalEnabled
           })
         });
 
@@ -580,6 +717,9 @@
               copyBtn.onclick = () => navigator.clipboard?.writeText(payload.final_answer);
               bubble.meta.appendChild(info);
               bubble.meta.appendChild(copyBtn);
+              if (payload.evaluation) {
+                renderEvalPanel(bubble, payload.evaluation);
+              }
               if (voiceEnabled && "speechSynthesis" in window) {
                 window.speechSynthesis.cancel();
                 window.speechSynthesis.speak(new SpeechSynthesisUtterance(payload.final_answer));
@@ -979,6 +1119,11 @@
     onlineBtn.onclick = async () => {
       allowOnline = !allowOnline;
       await fetch("/api/config", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ allow_online: allowOnline }) });
+      await refreshStatus();
+    };
+    evalBtn.onclick = async () => {
+      evalEnabled = !evalEnabled;
+      await fetch("/api/config", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ evaluation_enabled: evalEnabled }) });
       await refreshStatus();
     };
     document.getElementById("tts-btn").onclick = () => {

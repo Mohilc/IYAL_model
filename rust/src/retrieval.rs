@@ -288,8 +288,19 @@ impl ConfidenceGatedRetriever {
         route_kind: RouteKind,
         allow_online: bool,
     ) -> RetrievalOutcome {
+        self.resolve_context_with_threshold(query, rag, route_kind, allow_online, self.local_confidence_threshold)
+    }
+
+    pub fn resolve_context_with_threshold(
+        &self,
+        query: &str,
+        rag: &mut LocalRagStore,
+        route_kind: RouteKind,
+        allow_online: bool,
+        min_confidence: f64,
+    ) -> RetrievalOutcome {
         let jev = if !rag.chunks.is_empty() {
-            rag.search_jev(query, 2, None)
+            rag.search_jev_with_threshold(query, 2, None, min_confidence)
         } else {
             JevDecision {
                 sufficient: false,
@@ -308,7 +319,7 @@ impl ConfidenceGatedRetriever {
                 used_external: false,
                 source_label: "noul_conflict".into(),
                 local_confidence: jev.confidence,
-                threshold: self.local_confidence_threshold,
+                threshold: min_confidence,
                 jev,
                 external_docs: Vec::new(),
                 ingested_chunks: 0,
@@ -316,12 +327,12 @@ impl ConfidenceGatedRetriever {
         }
 
         // Threshold met locally: return local context with ZERO external network/feed calls.
-        if jev.sufficient && jev.confidence >= self.local_confidence_threshold && !jev.hits.is_empty() {
+        if jev.sufficient && jev.confidence >= min_confidence && !jev.hits.is_empty() {
             return RetrievalOutcome {
                 used_external: false,
                 source_label: "local_okf".into(),
                 local_confidence: jev.confidence,
-                threshold: self.local_confidence_threshold,
+                threshold: min_confidence,
                 jev,
                 external_docs: Vec::new(),
                 ingested_chunks: 0,
@@ -333,7 +344,7 @@ impl ConfidenceGatedRetriever {
                 used_external: false,
                 source_label: "none".into(),
                 local_confidence: jev.confidence,
-                threshold: self.local_confidence_threshold,
+                threshold: min_confidence,
                 jev,
                 external_docs: Vec::new(),
                 ingested_chunks: 0,
@@ -379,7 +390,7 @@ impl ConfidenceGatedRetriever {
             used_external: !fetched.is_empty(),
             source_label: if fetched.is_empty() { "none".into() } else { format!("external:{used_name}") },
             local_confidence: jev.confidence,
-            threshold: self.local_confidence_threshold,
+            threshold: min_confidence,
             jev,
             external_docs: fetched,
             ingested_chunks: ingested,
