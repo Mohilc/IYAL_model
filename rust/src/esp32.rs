@@ -198,11 +198,22 @@ impl Esp32Bridge {
                 ("tool", JsonValue::String("esp32_write".into())),
                 ("args", json_obj([
                     ("node", JsonValue::String(node.into())),
-                    ("pin_or_device", JsonValue::String(target)),
+                    ("pin_or_device", JsonValue::String(target.clone())),
                     ("value", JsonValue::Number(val_num)),
                 ])),
             ]);
-            return self.dispatch_http(&cfg, &payload, None);
+            let ack = self.dispatch_http(&cfg, &payload, None);
+            if ack.get("error").is_some() || ack.get("value").is_some() {
+                return ack;
+            }
+            // Firmware may acknowledge a successful write without echoing the value; record the
+            // acknowledged request value (never a substituted zero).
+            return json_obj([
+                ("status", JsonValue::String(ack.get("status").and_then(|v| v.as_str()).unwrap_or("ok").into())),
+                ("node", JsonValue::String(node.into())),
+                ("target", JsonValue::String(target)),
+                ("value", JsonValue::Number(val_num)),
+            ]);
         }
 
         json_obj([("error", JsonValue::String(format!("Unsupported transport '{}'", cfg.transport)))])

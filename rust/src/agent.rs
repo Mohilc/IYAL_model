@@ -627,8 +627,10 @@ impl AgentEngine {
                             parts.push(format!("Action awaiting confirmation: {reason}"));
                         } else if res.get("status").and_then(|v| v.as_str()) == Some("ok") {
                             let tgt = res.get("target").and_then(|v| v.as_str()).unwrap_or("device");
-                            let val = res.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                            parts.push(format!("set {tgt} to {val}"));
+                            match res.get("value").and_then(|v| v.as_f64()) {
+                                Some(val) => parts.push(format!("set {tgt} to {val}")),
+                                None => parts.push(format!("set {tgt} (acknowledged)")),
+                            }
                         }
                     }
                     "memory_store" => {
@@ -1117,7 +1119,14 @@ impl AgentEngine {
             }
             let r1 = self.run_tool_step(1, "memory_store", json_obj(a), confirm, on_step, &mut steps);
             tools += 1;
-            let msg = if act == "list" {
+            let msg = if r1.get("error").is_some() {
+                // Never echo a rejected value back to the user; the tool error may contain it.
+                if r1.get("safety_blocked").is_some() {
+                    format!("I did not save {key}: the request was rejected by the memory safety policy.")
+                } else {
+                    format!("I could not complete the memory {act} for {key}.")
+                }
+            } else if act == "list" {
                 format!("Saved memory: {}", r1.get("facts").map(|f| f.to_json_string()).unwrap_or_else(|| "{}".into()))
             } else if act == "get" {
                 let got = r1.get("value").and_then(|v| v.as_str()).unwrap_or("not set");

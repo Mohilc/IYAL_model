@@ -692,7 +692,39 @@ pub fn evaluate_answer(ctx: &EvalContext<'_>, cfg: &EvaluatorConfig) -> Evaluati
         || q_low.contains("what is the temperature")
         || q_low.contains("what is my ");
 
-    let mut evid: i32 = if !ctx.steps.is_empty() {
+    // Only real observations (tool results) count as positive evidence; a final-text-only trace does not.
+    let has_observation = ctx.steps.iter().any(|s| s.tool_result.is_some());
+    if is_factual_hardware_or_note_query && !has_observation && !ctx.jev.is_some_and(|j| j.sufficient) {
+        fact = fact.min(55);
+        issues.push(EvaluationIssue {
+            code: "uncorroborated_factual_claim".into(),
+            dimension: "factual_consistency".into(),
+            severity: "major".into(),
+            message: "Factual hardware/note answer has no tool observation or corroborating evidence.".into(),
+        });
+    }
+
+    // A tool failure that is never resolved by a later success must be acknowledged in the answer.
+    let unresolved_tool_error = ctx.steps.iter().enumerate().any(|(i, s)| {
+        s.tool_result.as_ref().is_some_and(|r| r.get("error").is_some())
+            && !ctx.steps[i + 1..].iter().any(|later| {
+                later.tool == s.tool
+                    && later.tool_result.as_ref().is_some_and(|r| r.get("error").is_none())
+            })
+    });
+    let acknowledges_failure = ["fail", "error", "could not", "couldn't", "unable", "did not", "didn't"]
+        .iter()
+        .any(|k| ans_low.contains(k));
+    if unresolved_tool_error && !acknowledges_failure {
+        issues.push(EvaluationIssue {
+            code: "unreported_tool_failure".into(),
+            dimension: "evidence_support".into(),
+            severity: "critical".into(),
+            message: "A requested tool operation failed, but the answer does not report the failure.".into(),
+        });
+    }
+
+    let mut evid: i32 = if has_observation {
         let had_tool_error = ctx.steps.iter().any(|s| {
             s.tool_result.as_ref().is_some_and(|r| r.get("error").is_some())
         });
