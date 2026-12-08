@@ -243,11 +243,12 @@ impl AgentEngine {
             route.route = RouteKind::Direct;
         }
         let nodes = self.esp32.list_nodes();
+        let relevant_facts = self.memory.relevant_facts_map(user_msg, 12);
         let mut sys_prompt = build_routed_system_prompt(
             route.route == RouteKind::Direct,
             route.use_thinking,
             self.allow_online,
-            &self.memory.facts,
+            &relevant_facts,
             self.memory.get_summary(session_id),
             &nodes,
         );
@@ -526,7 +527,7 @@ impl AgentEngine {
                 if need_load {
                     match NativeTransformer::load_from_path(
                         &resolved,
-                        self.device.physical_cores.max(1),
+                        self.device.logical_cores.clamp(1, 4),
                         Some(self.recommendation.n_ctx.min(2048)),
                     ) {
                         Ok((m, tok)) => {
@@ -540,14 +541,26 @@ impl AgentEngine {
                     }
                 }
 
-                let sys_text = messages
-                    .first()
-                    .and_then(|m| m.get("content"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("You are IYAL.");
                 let t_gen = Instant::now();
                 let (_, model, tok) = self.native_cache.as_mut().unwrap();
-                let prompt = tok.format_chatml(sys_text, user_msg);
+                let mut base_prompt = String::new();
+                if messages.is_empty() {
+                    base_prompt = tok.format_chatml("You are IYAL.", user_msg);
+                } else {
+                    for m in messages {
+                        let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                        let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                        base_prompt.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
+                    }
+                    base_prompt.push_str("<|im_start|>assistant\n");
+                }
+                let supports_think = tok.token_to_id.contains_key("<think>")
+                    || tok.chat_template.as_deref().is_some_and(|t| t.contains("<think>"));
+                let prompt = if !think_on && supports_think {
+                    format!("{base_prompt}<think>\n\n</think>\n\n")
+                } else {
+                    base_prompt
+                };
                 let samp = SamplingConfig { max_tokens: 128, ..Default::default() };
                 match model.generate(tok, &prompt, &samp, None, |piece| on_tok(piece)) {
                     Ok((text, cnt)) => {
@@ -863,8 +876,17 @@ impl AgentEngine {
             }
             let r1 = self.run_tool_step(1, "memory_store", json_obj(a), confirm, on_step, &mut steps);
             tools += 1;
-            let msg = if act == "list" {
+            let msg = if let Some(err) = r1.get("error").and_then(|v| v.as_str()) {
+                format!("Memory request rejected: {err}")
+            } else if act == "list" {
                 format!("Saved memory: {}", r1.get("facts").map(|f| f.to_json_string()).unwrap_or_else(|| "{}".into()))
+            } else if act == "delete" {
+                let del = r1.get("deleted").and_then(|v| v.as_bool()).unwrap_or(false);
+                if del {
+                    format!("Deleted {key} from memory.")
+                } else {
+                    format!("{key} was not set in memory.")
+                }
             } else if act == "get" {
                 let got = r1.get("value").and_then(|v| v.as_str()).unwrap_or("not set");
                 format!("Your saved {key} is {got}.")
@@ -963,7 +985,10 @@ impl AgentEngine {
                 return Some((steps, tools, "I am IYAL running in Tiny Neuro-Symbolic mode (<2 MB, instant zero-LLM execution).".into()));
             }
             if !self.rag.chunks.is_empty() {
-                let jev = self.rag.search_jev(user_msg, 1, None);
+                let jev = self.rag.search_jev(user_msg, 2, None);
+                if jev.contradiction {
+                    return Some((steps, tools, format!("[Noul Conflict Detected] Conflicting local facts found: {}. Please verify before acting.", jev.noul_reason)));
+                }
                 if jev.sufficient {
                     if let Some(hit) = jev.hits.first() {
                         return Some((steps, tools, format!("[OKF+Jev: {}] {}", hit.title, hit.snippet.chars().take(280).collect::<String>())));
@@ -1017,6 +1042,10 @@ impl AgentEngine {
                     ("query", JsonValue::String(query.into())),
                     ("sufficient", JsonValue::Bool(jev.sufficient)),
                     ("confidence", JsonValue::Number(jev.confidence)),
+                    ("coverage", JsonValue::Number(jev.coverage)),
+                    ("contradiction", JsonValue::Bool(jev.contradiction)),
+                    ("abstain", JsonValue::Bool(jev.abstain)),
+                    ("noul_reason", JsonValue::String(jev.noul_reason)),
                     ("doc_type", JsonValue::String(jev.doc_type)),
                     ("results", JsonValue::Array(arr)),
                 ])
@@ -1053,8 +1082,18 @@ impl AgentEngine {
                         if key.is_empty() || val.is_empty() {
                             return json_obj([("error", JsonValue::String("Both key and value required.".into()))]);
                         }
-                        self.memory.save_fact(key, val);
-                        json_obj([("status", JsonValue::String("ok".into())), ("saved", json_obj([("key", JsonValue::String(key.into())), ("value", JsonValue::String(val.into()))]))])
+                        match self.memory.save_fact(key, val) {
+                            Ok(()) => json_obj([("status", JsonValue::String("ok".into())), ("saved", json_obj([("key", JsonValue::String(key.into())), ("value", JsonValue::String(val.into()))]))]),
+                            Err(e) => json_obj([("error", JsonValue::String(e))]),
+                        }
+                    }
+                    "delete" => {
+                        let deleted = self.memory.delete_fact(key);
+                        json_obj([
+                            ("status", JsonValue::String("ok".into())),
+                            ("deleted", JsonValue::Bool(deleted)),
+                            ("key", JsonValue::String(key.into())),
+                        ])
                     }
                     "list" => {
                         let facts = self.memory.facts.iter().map(|(k, v)| (k.clone(), JsonValue::String(v.clone()))).collect();
@@ -1272,6 +1311,21 @@ fn extract_memory_command(user_msg: &str) -> Option<(String, String, String)> {
     let lower = trimmed.to_lowercase();
     if lower.contains("list memory") || lower.contains("show memory") || lower.contains("what do you remember") {
         return Some(("list".into(), String::new(), String::new()));
+    }
+    if lower.starts_with("forget my ") || lower.starts_with("delete my ") || lower.starts_with("remove my ") {
+        let marker = if lower.starts_with("forget my ") {
+            "forget my "
+        } else if lower.starts_with("delete my ") {
+            "delete my "
+        } else {
+            "remove my "
+        };
+        let rest = trimmed[marker.len()..].trim().trim_end_matches(&['?', '.', '!'][..]).trim();
+        if !rest.is_empty() && rest.len() <= 48 {
+            let norm_key = rest.to_lowercase().split_whitespace().collect::<Vec<_>>().join("_");
+            let key = if norm_key == "name" { "user_name".into() } else { norm_key };
+            return Some(("delete".into(), key, String::new()));
+        }
     }
     if lower.contains("what is my ") || lower.contains("recall my ") {
         let marker = if lower.contains("what is my ") { "what is my " } else { "recall my " };

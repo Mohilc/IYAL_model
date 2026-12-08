@@ -9,10 +9,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::compiler::{ggml_type_from_id, inspect_iyal};
 use crate::json::parse_json;
 use crate::model::gguf::{parse_gguf, GgmlType};
-use crate::quantization::dequantize_row;
-use crate::tensor::{add_inplace, apply_rope, matvec_quant, rmsnorm, softmax_inplace, swiglu_into};
+use crate::quantization::{accum_weighted_q8_0, dequantize_row, quantize_q8_0_into, vec_dot_q8_0_f32};
+use crate::tensor::{
+    add_inplace, apply_rope_partial, delta_net_head_step, l2_norm_inplace, matvec_quant, rmsnorm,
+    sigmoid, softplus, softmax_inplace, swiglu_into,
+};
 use crate::tokenizer::{BpeTokenizer, Utf8StreamDecoder};
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct TransformerConfig {
     pub architecture: String,
@@ -26,6 +30,15 @@ pub struct TransformerConfig {
     pub max_seq_len: usize,
     pub rms_eps: f32,
     pub rope_theta: f32,
+    pub rope_dim: usize,
+    pub full_attention_interval: usize,
+    pub nextn_predict_layers: usize,
+    pub recurrent_layers: Vec<bool>,
+    pub ssm_conv_kernel: usize,
+    pub ssm_state_size: usize,
+    pub ssm_group_count: usize,
+    pub ssm_time_step_rank: usize,
+    pub ssm_inner_size: usize,
 }
 
 #[allow(dead_code)]
@@ -52,14 +65,94 @@ pub struct TransformerLayerWeights {
     pub w_down: QuantTensor,
 }
 
+#[derive(Debug, Clone)]
+pub struct Qwen35AttnLayerWeights {
+    pub attn_norm: Vec<f32>,
+    pub wq_gate: QuantTensor,
+    pub wk: QuantTensor,
+    pub wv: QuantTensor,
+    pub wo: QuantTensor,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub post_attn_norm: Vec<f32>,
+    pub w_gate: QuantTensor,
+    pub w_up: QuantTensor,
+    pub w_down: QuantTensor,
+}
+
+#[derive(Debug, Clone)]
+pub struct Qwen35DeltaNetLayerWeights {
+    pub attn_norm: Vec<f32>,
+    pub wqkv_gate: Option<QuantTensor>,
+    pub wqkv: Option<QuantTensor>,
+    pub wgate: Option<QuantTensor>,
+    pub ssm_conv1d: Vec<f32>,
+    pub ssm_beta_alpha: Option<QuantTensor>,
+    pub ssm_beta: Option<QuantTensor>,
+    pub ssm_alpha: Option<QuantTensor>,
+    pub ssm_a: Vec<f32>,
+    pub ssm_dt_bias: Vec<f32>,
+    pub ssm_norm: Vec<f32>,
+    pub ssm_out: QuantTensor,
+    pub post_attn_norm: Vec<f32>,
+    pub w_gate: QuantTensor,
+    pub w_up: QuantTensor,
+    pub w_down: QuantTensor,
+}
+
+#[derive(Debug, Clone)]
+pub enum LayerWeights {
+    Standard(TransformerLayerWeights),
+    Qwen35Attn(Qwen35AttnLayerWeights),
+    Qwen35DeltaNet(Qwen35DeltaNetLayerWeights),
+}
+
+#[derive(Debug, Clone)]
+pub enum KvCacheStorage {
+    Q8_0 {
+        k: Vec<Vec<u8>>,
+        v: Vec<Vec<u8>>,
+        head_bytes: usize,
+    },
+    F32 {
+        k: Vec<Vec<f32>>,
+        v: Vec<Vec<f32>>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ScratchBuffers {
+    xb: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    att_out: Vec<f32>,
+    proj: Vec<f32>,
+    hb1: Vec<f32>,
+    hb2: Vec<f32>,
+    h_act: Vec<f32>,
+    norm_tmp: Vec<f32>,
+    scores: Vec<f32>,
+    logits: Vec<f32>,
+    q_gate_full: Vec<f32>,
+    attn_gate: Vec<f32>,
+    qkv_z: Vec<f32>,
+    conv_out: Vec<f32>,
+    beta_alpha: Vec<f32>,
+    ssm_out_buf: Vec<f32>,
+    delta_tmp: Vec<f32>,
+}
+
 pub struct NativeTransformer {
     pub cfg: TransformerConfig,
     pub tok_embeddings: QuantTensor,
     pub output_norm: Vec<f32>,
-    pub output_proj: QuantTensor,
-    pub layers: Vec<TransformerLayerWeights>,
-    pub k_cache: Vec<Vec<f32>>,
-    pub v_cache: Vec<Vec<f32>>,
+    pub output_proj: Option<QuantTensor>,
+    pub layers: Vec<LayerWeights>,
+    pub kv_cache: KvCacheStorage,
+    pub conv_states: Vec<Vec<f32>>,
+    pub ssm_states: Vec<Vec<f32>>,
+    scratch: ScratchBuffers,
     pub threads: usize,
 }
 
@@ -179,18 +272,102 @@ struct TensorSliceMeta {
 }
 
 impl NativeTransformer {
-    pub fn from_synthetic(cfg: TransformerConfig, layers: Vec<TransformerLayerWeights>, tok_embeddings: QuantTensor, output_norm: Vec<f32>, output_proj: QuantTensor, threads: usize) -> Self {
+    pub fn from_synthetic(
+        cfg: TransformerConfig,
+        layers: Vec<TransformerLayerWeights>,
+        tok_embeddings: QuantTensor,
+        output_norm: Vec<f32>,
+        output_proj: QuantTensor,
+        threads: usize,
+    ) -> Self {
+        let wrapped: Vec<LayerWeights> = layers.into_iter().map(LayerWeights::Standard).collect();
+        Self::from_layers(cfg, wrapped, tok_embeddings, output_norm, Some(output_proj), threads)
+    }
+
+    pub fn from_layers(
+        cfg: TransformerConfig,
+        layers: Vec<LayerWeights>,
+        tok_embeddings: QuantTensor,
+        output_norm: Vec<f32>,
+        output_proj: Option<QuantTensor>,
+        threads: usize,
+    ) -> Self {
         let kv_dim = cfg.n_kv_heads * cfg.head_dim;
-        let k_cache = vec![vec![0.0f32; cfg.max_seq_len * kv_dim]; cfg.n_layers];
-        let v_cache = vec![vec![0.0f32; cfg.max_seq_len * kv_dim]; cfg.n_layers];
+        let q_dim = cfg.n_heads * cfg.head_dim;
+        let is_recr = |l: usize| cfg.recurrent_layers.get(l).copied().unwrap_or(false);
+        let kv_cache = if cfg.head_dim > 0 && cfg.head_dim % 32 == 0 {
+            let head_bytes = (cfg.head_dim / 32) * 34;
+            let row_bytes = cfg.n_kv_heads * head_bytes;
+            let k = (0..cfg.n_layers)
+                .map(|l| if is_recr(l) { Vec::new() } else { vec![0u8; cfg.max_seq_len * row_bytes] })
+                .collect();
+            let v = (0..cfg.n_layers)
+                .map(|l| if is_recr(l) { Vec::new() } else { vec![0u8; cfg.max_seq_len * row_bytes] })
+                .collect();
+            KvCacheStorage::Q8_0 { k, v, head_bytes }
+        } else {
+            let k = (0..cfg.n_layers)
+                .map(|l| if is_recr(l) { Vec::new() } else { vec![0.0f32; cfg.max_seq_len * kv_dim] })
+                .collect();
+            let v = (0..cfg.n_layers)
+                .map(|l| if is_recr(l) { Vec::new() } else { vec![0.0f32; cfg.max_seq_len * kv_dim] })
+                .collect();
+            KvCacheStorage::F32 { k, v }
+        };
+
+        let ssm_k_dim = cfg.ssm_group_count * cfg.ssm_state_size;
+        let ssm_v_dim = cfg.ssm_inner_size;
+        let conv_dim = ssm_k_dim * 2 + ssm_v_dim;
+        let conv_hist = cfg.ssm_conv_kernel.saturating_sub(1);
+        let ssm_head_dim = if cfg.ssm_time_step_rank > 0 {
+            cfg.ssm_inner_size / cfg.ssm_time_step_rank
+        } else {
+            cfg.ssm_state_size
+        };
+        let conv_states = (0..cfg.n_layers)
+            .map(|l| if is_recr(l) { vec![0.0f32; conv_hist * conv_dim] } else { Vec::new() })
+            .collect();
+        let ssm_states = (0..cfg.n_layers)
+            .map(|l| {
+                if is_recr(l) {
+                    vec![0.0f32; cfg.ssm_time_step_rank * ssm_head_dim * ssm_head_dim]
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
+
+        let scratch = ScratchBuffers {
+            xb: vec![0.0f32; cfg.n_embd],
+            q: vec![0.0f32; q_dim],
+            k: vec![0.0f32; kv_dim],
+            v: vec![0.0f32; kv_dim],
+            att_out: vec![0.0f32; q_dim],
+            proj: vec![0.0f32; cfg.n_embd],
+            hb1: vec![0.0f32; cfg.ff_dim],
+            hb2: vec![0.0f32; cfg.ff_dim],
+            h_act: vec![0.0f32; cfg.ff_dim],
+            norm_tmp: vec![0.0f32; cfg.head_dim.max(ssm_head_dim).max(1)],
+            scores: vec![0.0f32; cfg.max_seq_len.max(1)],
+            logits: vec![0.0f32; cfg.vocab_size],
+            q_gate_full: vec![0.0f32; if cfg.architecture == "qwen35" { q_dim * 2 } else { 0 }],
+            attn_gate: vec![0.0f32; if cfg.architecture == "qwen35" { q_dim } else { 0 }],
+            qkv_z: vec![0.0f32; conv_dim + ssm_v_dim],
+            conv_out: vec![0.0f32; conv_dim],
+            beta_alpha: vec![0.0f32; cfg.ssm_time_step_rank * 2],
+            ssm_out_buf: vec![0.0f32; ssm_v_dim],
+            delta_tmp: vec![0.0f32; ssm_head_dim],
+        };
         Self {
             cfg,
             tok_embeddings,
             output_norm,
             output_proj,
             layers,
-            k_cache,
-            v_cache,
+            kv_cache,
+            conv_states,
+            ssm_states,
+            scratch,
             threads: threads.max(1),
         }
     }
@@ -209,25 +386,37 @@ impl NativeTransformer {
         I: Iterator<Item = &'a str>,
     {
         let mut has_ssm = false;
+        let mut has_tok = false;
+        let mut has_out_norm = false;
         for name in names {
             if name.contains(".ssm_conv1d") || name.contains(".ssm_in") {
                 has_ssm = true;
-                break;
+            }
+            if name == "token_embd.weight" {
+                has_tok = true;
+            }
+            if name == "output_norm.weight" {
+                has_out_norm = true;
             }
         }
-        if has_ssm || arch == "qwen35" {
+        if !["llama", "qwen2", "qwen3", "qwen35"].contains(&arch) {
+            return Err(format!("Unsupported native architecture '{arch}'"));
+        }
+        if has_ssm && arch != "qwen35" {
             return Err(format!(
-                "Architecture '{arch}' uses hybrid Gated DeltaNet recurrent state (ssm_conv1d/ssm_in) tensors; full native DeltaNet recurrence is pending parity verification in Phase 6b. Llama/TinyStories/Qwen2/Qwen3 dense transformer architectures execute natively."
+                "Architecture '{arch}' contains unexpected recurrent SSM tensors."
             ));
         }
-        if !["llama", "qwen2", "qwen3"].contains(&arch) {
-            return Err(format!("Unsupported native architecture '{arch}'"));
+        if !has_tok || !has_out_norm {
+            return Err(format!(
+                "Model missing required embedding/norm tensors (token_embd={has_tok}, output_norm={has_out_norm})"
+            ));
         }
         Ok(())
     }
 
     fn build_from_tensor_map(
-        cfg: TransformerConfig,
+        mut cfg: TransformerConfig,
         mut f: File,
         tmap: HashMap<String, TensorSliceMeta>,
         threads: usize,
@@ -257,40 +446,123 @@ impl NativeTransformer {
         let tok_embeddings = read_quant(&mut f, "token_embd.weight")?;
         let output_norm = read_vec_f32(&mut f, "output_norm.weight", cfg.n_embd)?;
         let output_proj = if tmap.contains_key("output.weight") {
-            read_quant(&mut f, "output.weight")?
+            Some(read_quant(&mut f, "output.weight")?)
         } else {
-            tok_embeddings.clone()
+            None
         };
 
         let mut layers = Vec::with_capacity(cfg.n_layers);
-        for l in 0..cfg.n_layers {
-            let p = |suffix: &str| format!("blk.{l}.{suffix}");
-            let q_norm = if tmap.contains_key(&p("attn_q_norm.weight")) {
-                Some(read_vec_f32(&mut f, &p("attn_q_norm.weight"), cfg.head_dim)?)
-            } else {
-                None
-            };
-            let k_norm = if tmap.contains_key(&p("attn_k_norm.weight")) {
-                Some(read_vec_f32(&mut f, &p("attn_k_norm.weight"), cfg.head_dim)?)
-            } else {
-                None
-            };
-            layers.push(TransformerLayerWeights {
-                attn_norm: read_vec_f32(&mut f, &p("attn_norm.weight"), cfg.n_embd)?,
-                wq: read_quant(&mut f, &p("attn_q.weight"))?,
-                wk: read_quant(&mut f, &p("attn_k.weight"))?,
-                wv: read_quant(&mut f, &p("attn_v.weight"))?,
-                wo: read_quant(&mut f, &p("attn_output.weight"))?,
-                q_norm,
-                k_norm,
-                ffn_norm: read_vec_f32(&mut f, &p("ffn_norm.weight"), cfg.n_embd)?,
-                w_gate: read_quant(&mut f, &p("ffn_gate.weight"))?,
-                w_up: read_quant(&mut f, &p("ffn_up.weight"))?,
-                w_down: read_quant(&mut f, &p("ffn_down.weight"))?,
-            });
+        if cfg.architecture == "qwen35" {
+            if cfg.recurrent_layers.len() != cfg.n_layers {
+                let interval = cfg.full_attention_interval.max(1);
+                cfg.recurrent_layers = (0..cfg.n_layers)
+                    .map(|l| {
+                        tmap.contains_key(&format!("blk.{l}.ssm_conv1d.weight"))
+                            || ((l + 1) % interval != 0)
+                    })
+                    .collect();
+            }
+            let ssm_k_dim = cfg.ssm_group_count * cfg.ssm_state_size;
+            let conv_dim = ssm_k_dim * 2 + cfg.ssm_inner_size;
+            let conv_elems = cfg.ssm_conv_kernel * conv_dim;
+            let nv = cfg.ssm_time_step_rank;
+            let hv_dim = if nv > 0 { cfg.ssm_inner_size / nv } else { cfg.ssm_state_size };
+
+            for l in 0..cfg.n_layers {
+                let p = |suffix: &str| format!("blk.{l}.{suffix}");
+                let is_recr = cfg.recurrent_layers[l] || tmap.contains_key(&p("ssm_conv1d.weight"));
+                cfg.recurrent_layers[l] = is_recr;
+                if is_recr {
+                    let wqkv_gate = if tmap.contains_key(&p("attn_qkv_gate.weight")) {
+                        Some(read_quant(&mut f, &p("attn_qkv_gate.weight"))?)
+                    } else {
+                        None
+                    };
+                    let (wqkv, wgate) = if wqkv_gate.is_none() {
+                        (
+                            Some(read_quant(&mut f, &p("attn_qkv.weight"))?),
+                            Some(read_quant(&mut f, &p("attn_gate.weight"))?),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    let ssm_beta_alpha = if tmap.contains_key(&p("ssm_beta_alpha.weight")) {
+                        Some(read_quant(&mut f, &p("ssm_beta_alpha.weight"))?)
+                    } else {
+                        None
+                    };
+                    let (ssm_beta, ssm_alpha) = if ssm_beta_alpha.is_none() {
+                        (
+                            Some(read_quant(&mut f, &p("ssm_beta.weight"))?),
+                            Some(read_quant(&mut f, &p("ssm_alpha.weight"))?),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    layers.push(LayerWeights::Qwen35DeltaNet(Qwen35DeltaNetLayerWeights {
+                        attn_norm: read_vec_f32(&mut f, &p("attn_norm.weight"), cfg.n_embd)?,
+                        wqkv_gate,
+                        wqkv,
+                        wgate,
+                        ssm_conv1d: read_vec_f32(&mut f, &p("ssm_conv1d.weight"), conv_elems)?,
+                        ssm_beta_alpha,
+                        ssm_beta,
+                        ssm_alpha,
+                        ssm_a: read_vec_f32(&mut f, &p("ssm_a"), nv)?,
+                        ssm_dt_bias: read_vec_f32(&mut f, &p("ssm_dt.bias"), nv)?,
+                        ssm_norm: read_vec_f32(&mut f, &p("ssm_norm.weight"), hv_dim)?,
+                        ssm_out: read_quant(&mut f, &p("ssm_out.weight"))?,
+                        post_attn_norm: read_vec_f32(&mut f, &p("post_attention_norm.weight"), cfg.n_embd)?,
+                        w_gate: read_quant(&mut f, &p("ffn_gate.weight"))?,
+                        w_up: read_quant(&mut f, &p("ffn_up.weight"))?,
+                        w_down: read_quant(&mut f, &p("ffn_down.weight"))?,
+                    }));
+                } else {
+                    layers.push(LayerWeights::Qwen35Attn(Qwen35AttnLayerWeights {
+                        attn_norm: read_vec_f32(&mut f, &p("attn_norm.weight"), cfg.n_embd)?,
+                        wq_gate: read_quant(&mut f, &p("attn_q.weight"))?,
+                        wk: read_quant(&mut f, &p("attn_k.weight"))?,
+                        wv: read_quant(&mut f, &p("attn_v.weight"))?,
+                        wo: read_quant(&mut f, &p("attn_output.weight"))?,
+                        q_norm: read_vec_f32(&mut f, &p("attn_q_norm.weight"), cfg.head_dim)?,
+                        k_norm: read_vec_f32(&mut f, &p("attn_k_norm.weight"), cfg.head_dim)?,
+                        post_attn_norm: read_vec_f32(&mut f, &p("post_attention_norm.weight"), cfg.n_embd)?,
+                        w_gate: read_quant(&mut f, &p("ffn_gate.weight"))?,
+                        w_up: read_quant(&mut f, &p("ffn_up.weight"))?,
+                        w_down: read_quant(&mut f, &p("ffn_down.weight"))?,
+                    }));
+                }
+            }
+        } else {
+            for l in 0..cfg.n_layers {
+                let p = |suffix: &str| format!("blk.{l}.{suffix}");
+                let q_norm = if tmap.contains_key(&p("attn_q_norm.weight")) {
+                    Some(read_vec_f32(&mut f, &p("attn_q_norm.weight"), cfg.head_dim)?)
+                } else {
+                    None
+                };
+                let k_norm = if tmap.contains_key(&p("attn_k_norm.weight")) {
+                    Some(read_vec_f32(&mut f, &p("attn_k_norm.weight"), cfg.head_dim)?)
+                } else {
+                    None
+                };
+                layers.push(LayerWeights::Standard(TransformerLayerWeights {
+                    attn_norm: read_vec_f32(&mut f, &p("attn_norm.weight"), cfg.n_embd)?,
+                    wq: read_quant(&mut f, &p("attn_q.weight"))?,
+                    wk: read_quant(&mut f, &p("attn_k.weight"))?,
+                    wv: read_quant(&mut f, &p("attn_v.weight"))?,
+                    wo: read_quant(&mut f, &p("attn_output.weight"))?,
+                    q_norm,
+                    k_norm,
+                    ffn_norm: read_vec_f32(&mut f, &p("ffn_norm.weight"), cfg.n_embd)?,
+                    w_gate: read_quant(&mut f, &p("ffn_gate.weight"))?,
+                    w_up: read_quant(&mut f, &p("ffn_up.weight"))?,
+                    w_down: read_quant(&mut f, &p("ffn_down.weight"))?,
+                }));
+            }
         }
 
-        Ok(Self::from_synthetic(cfg, layers, tok_embeddings, output_norm, output_proj, threads))
+        Ok(Self::from_layers(cfg, layers, tok_embeddings, output_norm, output_proj, threads))
     }
 
     pub fn load_gguf(path: &Path, threads: usize, ctx_override: Option<usize>) -> Result<(Self, BpeTokenizer), String> {
@@ -303,9 +575,31 @@ impl NativeTransformer {
         let head_dim = gguf
             .meta_u64("attention.key_length")
             .unwrap_or((n_embd / n_heads.max(1)) as u64) as usize;
-        let n_layers = gguf.meta_u64("block_count").unwrap_or(1) as usize;
+        let raw_layers = gguf.meta_u64("block_count").unwrap_or(1) as usize;
+        let nextn_predict_layers = gguf.meta_u64("nextn_predict_layers").unwrap_or(0) as usize;
+        let n_layers = if gguf.architecture == "qwen35" && raw_layers > nextn_predict_layers {
+            raw_layers - nextn_predict_layers
+        } else {
+            raw_layers
+        };
         let ff_dim = gguf.meta_u64("feed_forward_length").unwrap_or((n_embd * 3) as u64) as usize;
         let train_ctx = gguf.meta_u64("context_length").unwrap_or(2048) as usize;
+        let rope_dim = gguf.meta_u64("rope.dimension_count").unwrap_or(head_dim as u64) as usize;
+        let full_attention_interval = gguf.meta_u64("attention.full_attention_interval").unwrap_or(4) as usize;
+        let recurrent_layers = if gguf.architecture == "qwen35" {
+            if let Some(arr) = gguf.meta_i64_array("attention.recurrent_layers") {
+                (0..n_layers)
+                    .map(|l| arr.get(l).copied().unwrap_or(0) != 0)
+                    .collect()
+            } else {
+                (0..n_layers)
+                    .map(|l| (l + 1) % full_attention_interval.max(1) != 0)
+                    .collect()
+            }
+        } else {
+            vec![false; n_layers]
+        };
+        let is_qwen35 = gguf.architecture == "qwen35";
         let cfg = TransformerConfig {
             architecture: gguf.architecture.clone(),
             n_layers,
@@ -318,6 +612,15 @@ impl NativeTransformer {
             max_seq_len: ctx_override.unwrap_or(train_ctx).min(train_ctx),
             rms_eps: gguf.meta_f64("attention.layer_norm_rms_epsilon").unwrap_or(1e-6) as f32,
             rope_theta: gguf.meta_f64("rope.freq_base").unwrap_or(10000.0) as f32,
+            rope_dim,
+            full_attention_interval,
+            nextn_predict_layers,
+            recurrent_layers,
+            ssm_conv_kernel: gguf.meta_u64("ssm.conv_kernel").unwrap_or(if is_qwen35 { 4 } else { 0 }) as usize,
+            ssm_state_size: gguf.meta_u64("ssm.state_size").unwrap_or(if is_qwen35 { 128 } else { 0 }) as usize,
+            ssm_group_count: gguf.meta_u64("ssm.group_count").unwrap_or(if is_qwen35 { 16 } else { 0 }) as usize,
+            ssm_time_step_rank: gguf.meta_u64("ssm.time_step_rank").unwrap_or(if is_qwen35 { 16 } else { 0 }) as usize,
+            ssm_inner_size: gguf.meta_u64("ssm.inner_size").unwrap_or(if is_qwen35 { 2048 } else { 0 }) as usize,
         };
         let mut tmap = HashMap::with_capacity(gguf.tensors.len());
         for t in gguf.tensors {
@@ -385,42 +688,128 @@ impl NativeTransformer {
             .unwrap_or_default();
         let bos = vj.get("bos_token_id").and_then(|v| v.as_f64()).map(|n| n as u32);
         let eos = vj.get("eos_token_id").and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
-        let tok = BpeTokenizer::from_vocab_and_merges(vocab, merges, bos, eos);
+        let pre = vj.get("pre").and_then(|v| v.as_str()).unwrap_or("default");
+        let tok = BpeTokenizer::from_vocab_and_merges(vocab, merges, bos, eos).with_pre_type(pre);
 
         let c = info.header_json.get("config").ok_or("Missing IYAL config")?;
         let n_embd = c.get("n_embd").and_then(|v| v.as_f64()).unwrap_or(512.0) as usize;
         let n_heads = c.get("n_heads").and_then(|v| v.as_f64()).unwrap_or(8.0) as usize;
         let n_kv_heads = c.get("n_kv_heads").and_then(|v| v.as_f64()).unwrap_or(n_heads as f64) as usize;
-        let n_layers = c.get("n_layers").and_then(|v| v.as_f64()).unwrap_or(1.0) as usize;
+        let head_dim = c
+            .get("head_dim")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as usize)
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| n_embd / n_heads.max(1));
+        let raw_layers = c.get("n_layers").and_then(|v| v.as_f64()).unwrap_or(1.0) as usize;
+        let nextn_predict_layers = c.get("nextn_predict_layers").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+        let is_qwen35 = arch == "qwen35";
+        let n_layers = if is_qwen35 && raw_layers > nextn_predict_layers {
+            raw_layers - nextn_predict_layers
+        } else {
+            raw_layers
+        };
         let ff_dim = c.get("feed_forward_length").and_then(|v| v.as_f64()).unwrap_or((n_embd * 3) as f64) as usize;
         let train_ctx = c.get("context_length").and_then(|v| v.as_f64()).unwrap_or(2048.0) as usize;
+        let rope_dim = c
+            .get("rope_dim")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as usize)
+            .filter(|&v| v > 0)
+            .unwrap_or(head_dim);
+        let full_attention_interval = c
+            .get("full_attention_interval")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as usize)
+            .filter(|&v| v > 0)
+            .unwrap_or(4);
+        let recurrent_layers = if is_qwen35 {
+            if let Some(arr) = c.get("recurrent_layers").and_then(|v| v.as_array()) {
+                (0..n_layers)
+                    .map(|l| arr.get(l).and_then(|x| x.as_f64()).unwrap_or(0.0) != 0.0)
+                    .collect()
+            } else {
+                (0..n_layers)
+                    .map(|l| {
+                        tmap.contains_key(&format!("blk.{l}.ssm_conv1d.weight"))
+                            || ((l + 1) % full_attention_interval != 0)
+                    })
+                    .collect()
+            }
+        } else {
+            vec![false; n_layers]
+        };
+        let mut ssm_conv_kernel = c.get("ssm_conv_kernel").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+        let mut ssm_state_size = c.get("ssm_state_size").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+        let mut ssm_group_count = c.get("ssm_group_count").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+        let mut ssm_time_step_rank = c.get("ssm_time_step_rank").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+        let mut ssm_inner_size = c.get("ssm_inner_size").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+        if is_qwen35 && ssm_conv_kernel == 0 {
+            ssm_conv_kernel = 4;
+            ssm_state_size = 128;
+            ssm_group_count = 16;
+            ssm_time_step_rank = 16;
+            ssm_inner_size = 2048;
+        }
         let cfg = TransformerConfig {
             architecture: arch,
             n_layers,
             n_embd,
             n_heads,
             n_kv_heads,
-            head_dim: n_embd / n_heads.max(1),
+            head_dim,
             ff_dim,
             vocab_size: tok.vocab.len(),
             max_seq_len: ctx_override.unwrap_or(train_ctx).min(train_ctx),
             rms_eps: c.get("rms_eps").and_then(|v| v.as_f64()).unwrap_or(1e-6) as f32,
             rope_theta: c.get("rope_theta").and_then(|v| v.as_f64()).unwrap_or(10000.0) as f32,
+            rope_dim,
+            full_attention_interval,
+            nextn_predict_layers,
+            recurrent_layers,
+            ssm_conv_kernel,
+            ssm_state_size,
+            ssm_group_count,
+            ssm_time_step_rank,
+            ssm_inner_size,
         };
         let model = Self::build_from_tensor_map(cfg, f, tmap, threads)?;
         Ok((model, tok))
     }
 
     pub fn clear_cache(&mut self) {
-        for c in &mut self.k_cache {
+        match &mut self.kv_cache {
+            KvCacheStorage::Q8_0 { k, v, .. } => {
+                for c in k {
+                    c.fill(0);
+                }
+                for c in v {
+                    c.fill(0);
+                }
+            }
+            KvCacheStorage::F32 { k, v } => {
+                for c in k {
+                    c.fill(0.0);
+                }
+                for c in v {
+                    c.fill(0.0);
+                }
+            }
+        }
+        for c in &mut self.conv_states {
             c.fill(0.0);
         }
-        for c in &mut self.v_cache {
+        for c in &mut self.ssm_states {
             c.fill(0.0);
         }
     }
 
     pub fn forward_token(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, String> {
+        self.forward_step(token, pos, true)?;
+        Ok(self.scratch.logits.clone())
+    }
+
+    fn forward_step(&mut self, token: u32, pos: usize, compute_logits: bool) -> Result<(), String> {
         if pos >= self.cfg.max_seq_len {
             return Err(format!("Context overflow at pos={pos} (max={})", self.cfg.max_seq_len));
         }
@@ -434,6 +823,8 @@ impl NativeTransformer {
         let kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
         let hd = self.cfg.head_dim;
         let ff = self.cfg.ff_dim;
+        let eps = self.cfg.rms_eps;
+        let rot_dim = self.cfg.rope_dim.min(hd);
         let kv_mul = (self.cfg.n_heads / self.cfg.n_kv_heads.max(1)).max(1);
 
         // Embedding lookup from quantized/F32 embedding row
@@ -446,96 +837,322 @@ impl NativeTransformer {
             d,
         )?;
 
-        let mut xb = vec![0.0f32; d];
-        let mut q = vec![0.0f32; q_dim];
-        let mut k = vec![0.0f32; kv_dim];
-        let mut v = vec![0.0f32; kv_dim];
-        let mut att_out = vec![0.0f32; q_dim];
-        let mut proj = vec![0.0f32; d];
-        let mut hb1 = vec![0.0f32; ff];
-        let mut hb2 = vec![0.0f32; ff];
-        let mut h_act = vec![0.0f32; ff];
-        let mut scores = vec![0.0f32; pos + 1];
+        let s = &mut self.scratch;
+        let kv = &mut self.kv_cache;
+        let conv_states = &mut self.conv_states;
+        let ssm_states = &mut self.ssm_states;
 
         for l in 0..self.cfg.n_layers {
-            let lw = &self.layers[l];
-            rmsnorm(&x, &lw.attn_norm, self.cfg.rms_eps, &mut xb);
+            match &self.layers[l] {
+                LayerWeights::Standard(lw) => {
+                    rmsnorm(&x, &lw.attn_norm, eps, &mut s.xb);
+                    matvec_quant(lw.wq.gtype, &lw.wq.bytes, &s.xb, &mut s.q, q_dim, d, self.threads)?;
+                    matvec_quant(lw.wk.gtype, &lw.wk.bytes, &s.xb, &mut s.k, kv_dim, d, self.threads)?;
+                    matvec_quant(lw.wv.gtype, &lw.wv.bytes, &s.xb, &mut s.v, kv_dim, d, self.threads)?;
 
-            matvec_quant(lw.wq.gtype, &lw.wq.bytes, &xb, &mut q, q_dim, d, self.threads)?;
-            matvec_quant(lw.wk.gtype, &lw.wk.bytes, &xb, &mut k, kv_dim, d, self.threads)?;
-            matvec_quant(lw.wv.gtype, &lw.wv.bytes, &xb, &mut v, kv_dim, d, self.threads)?;
-
-            if let Some(qn) = &lw.q_norm {
-                for h in 0..self.cfg.n_heads {
-                    let s = &mut q[h * hd..(h + 1) * hd];
-                    let tmp = s.to_vec();
-                    rmsnorm(&tmp, qn, self.cfg.rms_eps, s);
-                }
-            }
-            if let Some(kn) = &lw.k_norm {
-                for h in 0..self.cfg.n_kv_heads {
-                    let s = &mut k[h * hd..(h + 1) * hd];
-                    let tmp = s.to_vec();
-                    rmsnorm(&tmp, kn, self.cfg.rms_eps, s);
-                }
-            }
-
-            apply_rope(&mut q, self.cfg.n_heads, hd, pos, self.cfg.rope_theta);
-            apply_rope(&mut k, self.cfg.n_kv_heads, hd, pos, self.cfg.rope_theta);
-
-            let kc_off = pos * kv_dim;
-            self.k_cache[l][kc_off..kc_off + kv_dim].copy_from_slice(&k);
-            self.v_cache[l][kc_off..kc_off + kv_dim].copy_from_slice(&v);
-
-            att_out.fill(0.0);
-            let scale = 1.0 / (hd as f32).sqrt();
-            for h in 0..self.cfg.n_heads {
-                let qh = &q[h * hd..(h + 1) * hd];
-                let kvh = h / kv_mul;
-                for t in 0..=pos {
-                    let ko = t * kv_dim + kvh * hd;
-                    let kh = &self.k_cache[l][ko..ko + hd];
-                    let mut dot = 0.0f32;
-                    for i in 0..hd {
-                        dot += qh[i] * kh[i];
+                    if let Some(qn) = &lw.q_norm {
+                        for h in 0..self.cfg.n_heads {
+                            let qh = &mut s.q[h * hd..(h + 1) * hd];
+                            s.norm_tmp[..hd].copy_from_slice(qh);
+                            rmsnorm(&s.norm_tmp[..hd], qn, eps, qh);
+                        }
                     }
-                    scores[t] = dot * scale;
-                }
-                softmax_inplace(&mut scores[..=pos]);
-                let out_h = &mut att_out[h * hd..(h + 1) * hd];
-                for t in 0..=pos {
-                    let a = scores[t];
-                    let vo = t * kv_dim + kvh * hd;
-                    let vh = &self.v_cache[l][vo..vo + hd];
-                    for i in 0..hd {
-                        out_h[i] += a * vh[i];
+                    if let Some(kn) = &lw.k_norm {
+                        for h in 0..self.cfg.n_kv_heads {
+                            let kh = &mut s.k[h * hd..(h + 1) * hd];
+                            s.norm_tmp[..hd].copy_from_slice(kh);
+                            rmsnorm(&s.norm_tmp[..hd], kn, eps, kh);
+                        }
                     }
+
+                    apply_rope_partial(&mut s.q, self.cfg.n_heads, hd, rot_dim, pos, self.cfg.rope_theta);
+                    apply_rope_partial(&mut s.k, self.cfg.n_kv_heads, hd, rot_dim, pos, self.cfg.rope_theta);
+
+                    Self::causal_gqa_step(
+                        kv,
+                        l,
+                        pos,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        hd,
+                        kv_dim,
+                        kv_mul,
+                        &s.q,
+                        &s.k,
+                        &s.v,
+                        &mut s.scores,
+                        &mut s.att_out,
+                    );
+
+                    matvec_quant(lw.wo.gtype, &lw.wo.bytes, &s.att_out, &mut s.proj, d, q_dim, self.threads)?;
+                    add_inplace(&mut x, &s.proj);
+
+                    rmsnorm(&x, &lw.ffn_norm, eps, &mut s.xb);
+                    matvec_quant(lw.w_gate.gtype, &lw.w_gate.bytes, &s.xb, &mut s.hb1, ff, d, self.threads)?;
+                    matvec_quant(lw.w_up.gtype, &lw.w_up.bytes, &s.xb, &mut s.hb2, ff, d, self.threads)?;
+                    swiglu_into(&s.hb1, &s.hb2, &mut s.h_act);
+                    matvec_quant(lw.w_down.gtype, &lw.w_down.bytes, &s.h_act, &mut s.proj, d, ff, self.threads)?;
+                    add_inplace(&mut x, &s.proj);
+                }
+                LayerWeights::Qwen35Attn(lw) => {
+                    rmsnorm(&x, &lw.attn_norm, eps, &mut s.xb);
+                    matvec_quant(lw.wq_gate.gtype, &lw.wq_gate.bytes, &s.xb, &mut s.q_gate_full, q_dim * 2, d, self.threads)?;
+                    for h in 0..self.cfg.n_heads {
+                        let sb = h * 2 * hd;
+                        s.q[h * hd..(h + 1) * hd].copy_from_slice(&s.q_gate_full[sb..sb + hd]);
+                        s.attn_gate[h * hd..(h + 1) * hd].copy_from_slice(&s.q_gate_full[sb + hd..sb + 2 * hd]);
+                    }
+                    matvec_quant(lw.wk.gtype, &lw.wk.bytes, &s.xb, &mut s.k, kv_dim, d, self.threads)?;
+                    matvec_quant(lw.wv.gtype, &lw.wv.bytes, &s.xb, &mut s.v, kv_dim, d, self.threads)?;
+
+                    for h in 0..self.cfg.n_heads {
+                        let qh = &mut s.q[h * hd..(h + 1) * hd];
+                        s.norm_tmp[..hd].copy_from_slice(qh);
+                        rmsnorm(&s.norm_tmp[..hd], &lw.q_norm, eps, qh);
+                    }
+                    for h in 0..self.cfg.n_kv_heads {
+                        let kh = &mut s.k[h * hd..(h + 1) * hd];
+                        s.norm_tmp[..hd].copy_from_slice(kh);
+                        rmsnorm(&s.norm_tmp[..hd], &lw.k_norm, eps, kh);
+                    }
+
+                    apply_rope_partial(&mut s.q, self.cfg.n_heads, hd, rot_dim, pos, self.cfg.rope_theta);
+                    apply_rope_partial(&mut s.k, self.cfg.n_kv_heads, hd, rot_dim, pos, self.cfg.rope_theta);
+
+                    Self::causal_gqa_step(
+                        kv,
+                        l,
+                        pos,
+                        self.cfg.n_heads,
+                        self.cfg.n_kv_heads,
+                        hd,
+                        kv_dim,
+                        kv_mul,
+                        &s.q,
+                        &s.k,
+                        &s.v,
+                        &mut s.scores,
+                        &mut s.att_out,
+                    );
+
+                    for i in 0..q_dim {
+                        s.att_out[i] *= sigmoid(s.attn_gate[i]);
+                    }
+                    matvec_quant(lw.wo.gtype, &lw.wo.bytes, &s.att_out, &mut s.proj, d, q_dim, self.threads)?;
+                    add_inplace(&mut x, &s.proj);
+
+                    rmsnorm(&x, &lw.post_attn_norm, eps, &mut s.xb);
+                    matvec_quant(lw.w_gate.gtype, &lw.w_gate.bytes, &s.xb, &mut s.hb1, ff, d, self.threads)?;
+                    matvec_quant(lw.w_up.gtype, &lw.w_up.bytes, &s.xb, &mut s.hb2, ff, d, self.threads)?;
+                    swiglu_into(&s.hb1, &s.hb2, &mut s.h_act);
+                    matvec_quant(lw.w_down.gtype, &lw.w_down.bytes, &s.h_act, &mut s.proj, d, ff, self.threads)?;
+                    add_inplace(&mut x, &s.proj);
+                }
+                LayerWeights::Qwen35DeltaNet(lw) => {
+                    rmsnorm(&x, &lw.attn_norm, eps, &mut s.xb);
+
+                    let nk = self.cfg.ssm_group_count;
+                    let nv = self.cfg.ssm_time_step_rank;
+                    let sv = self.cfg.ssm_state_size;
+                    let key_dim = nk * sv;
+                    let z_dim = self.cfg.ssm_inner_size;
+                    let qkv_dim = key_dim * 2 + z_dim;
+                    let hv_dim = z_dim / nv.max(1);
+
+                    if let Some(wqkv_z) = &lw.wqkv_gate {
+                        matvec_quant(wqkv_z.gtype, &wqkv_z.bytes, &s.xb, &mut s.qkv_z, qkv_dim + z_dim, d, self.threads)?;
+                    } else if let (Some(wqkv), Some(wg)) = (&lw.wqkv, &lw.wgate) {
+                        matvec_quant(wqkv.gtype, &wqkv.bytes, &s.xb, &mut s.qkv_z[..qkv_dim], qkv_dim, d, self.threads)?;
+                        matvec_quant(wg.gtype, &wg.bytes, &s.xb, &mut s.qkv_z[qkv_dim..qkv_dim + z_dim], z_dim, d, self.threads)?;
+                    }
+
+                    if let Some(wba) = &lw.ssm_beta_alpha {
+                        matvec_quant(wba.gtype, &wba.bytes, &s.xb, &mut s.beta_alpha, nv * 2, d, self.threads)?;
+                    } else if let (Some(wb), Some(wa)) = (&lw.ssm_beta, &lw.ssm_alpha) {
+                        matvec_quant(wb.gtype, &wb.bytes, &s.xb, &mut s.beta_alpha[..nv], nv, d, self.threads)?;
+                        matvec_quant(wa.gtype, &wa.bytes, &s.xb, &mut s.beta_alpha[nv..2 * nv], nv, d, self.threads)?;
+                    }
+
+                    // Causal depthwise conv1d + SiLU over qkv_mixed
+                    let conv_k = self.cfg.ssm_conv_kernel.max(1);
+                    let hist_len = conv_k - 1;
+                    let cs = &mut conv_states[l];
+                    let cw = &lw.ssm_conv1d;
+                    if conv_k == 4 {
+                        for c in 0..qkv_dim {
+                            let ho = c * 3;
+                            let wo = c * 4;
+                            let cur = s.qkv_z[c];
+                            let raw = cs[ho] * cw[wo]
+                                + cs[ho + 1] * cw[wo + 1]
+                                + cs[ho + 2] * cw[wo + 2]
+                                + cur * cw[wo + 3];
+                            cs[ho] = cs[ho + 1];
+                            cs[ho + 1] = cs[ho + 2];
+                            cs[ho + 2] = cur;
+                            s.conv_out[c] = crate::tensor::silu(raw);
+                        }
+                    } else {
+                        for c in 0..qkv_dim {
+                            let ho = c * hist_len;
+                            let wo = c * conv_k;
+                            let cur = s.qkv_z[c];
+                            let mut raw = cur * cw[wo + hist_len];
+                            for k_idx in 0..hist_len {
+                                raw += cs[ho + k_idx] * cw[wo + k_idx];
+                            }
+                            for k_idx in 0..hist_len.saturating_sub(1) {
+                                cs[ho + k_idx] = cs[ho + k_idx + 1];
+                            }
+                            if hist_len > 0 {
+                                cs[ho + hist_len - 1] = cur;
+                            }
+                            s.conv_out[c] = crate::tensor::silu(raw);
+                        }
+                    }
+
+                    let (q_all, kv_rest) = s.conv_out[..qkv_dim].split_at_mut(key_dim);
+                    let (k_all, v_all) = kv_rest.split_at_mut(key_dim);
+                    for hk in 0..nk {
+                        l2_norm_inplace(&mut q_all[hk * sv..(hk + 1) * sv], eps);
+                        l2_norm_inplace(&mut k_all[hk * sv..(hk + 1) * sv], eps);
+                    }
+
+                    let gdn_scale = 1.0 / (hv_dim as f32).sqrt();
+                    let state_stride = hv_dim * hv_dim;
+                    let st = &mut ssm_states[l];
+                    for h in 0..nv {
+                        let hk = h % nk.max(1);
+                        let beta = sigmoid(s.beta_alpha[h]);
+                        let gate = softplus(s.beta_alpha[nv + h] + lw.ssm_dt_bias[h]) * lw.ssm_a[h];
+                        let decay = gate.exp();
+                        delta_net_head_step(
+                            &mut st[h * state_stride..(h + 1) * state_stride],
+                            &q_all[hk * sv..(hk + 1) * sv],
+                            &k_all[hk * sv..(hk + 1) * sv],
+                            &v_all[h * hv_dim..(h + 1) * hv_dim],
+                            decay,
+                            beta,
+                            gdn_scale,
+                            &mut s.delta_tmp[..hv_dim],
+                            &mut s.ssm_out_buf[h * hv_dim..(h + 1) * hv_dim],
+                        );
+                    }
+
+                    let z_slice = &s.qkv_z[qkv_dim..qkv_dim + z_dim];
+                    for h in 0..nv {
+                        let out_h = &mut s.ssm_out_buf[h * hv_dim..(h + 1) * hv_dim];
+                        s.norm_tmp[..hv_dim].copy_from_slice(out_h);
+                        rmsnorm(&s.norm_tmp[..hv_dim], &lw.ssm_norm, eps, out_h);
+                        let zh = &z_slice[h * hv_dim..(h + 1) * hv_dim];
+                        for i in 0..hv_dim {
+                            out_h[i] *= crate::tensor::silu(zh[i]);
+                        }
+                    }
+
+                    matvec_quant(lw.ssm_out.gtype, &lw.ssm_out.bytes, &s.ssm_out_buf[..z_dim], &mut s.proj, d, z_dim, self.threads)?;
+                    add_inplace(&mut x, &s.proj);
+
+                    rmsnorm(&x, &lw.post_attn_norm, eps, &mut s.xb);
+                    matvec_quant(lw.w_gate.gtype, &lw.w_gate.bytes, &s.xb, &mut s.hb1, ff, d, self.threads)?;
+                    matvec_quant(lw.w_up.gtype, &lw.w_up.bytes, &s.xb, &mut s.hb2, ff, d, self.threads)?;
+                    swiglu_into(&s.hb1, &s.hb2, &mut s.h_act);
+                    matvec_quant(lw.w_down.gtype, &lw.w_down.bytes, &s.h_act, &mut s.proj, d, ff, self.threads)?;
+                    add_inplace(&mut x, &s.proj);
                 }
             }
-
-            matvec_quant(lw.wo.gtype, &lw.wo.bytes, &att_out, &mut proj, d, q_dim, self.threads)?;
-            add_inplace(&mut x, &proj);
-
-            rmsnorm(&x, &lw.ffn_norm, self.cfg.rms_eps, &mut xb);
-            matvec_quant(lw.w_gate.gtype, &lw.w_gate.bytes, &xb, &mut hb1, ff, d, self.threads)?;
-            matvec_quant(lw.w_up.gtype, &lw.w_up.bytes, &xb, &mut hb2, ff, d, self.threads)?;
-            swiglu_into(&hb1, &hb2, &mut h_act);
-            matvec_quant(lw.w_down.gtype, &lw.w_down.bytes, &h_act, &mut proj, d, ff, self.threads)?;
-            add_inplace(&mut x, &proj);
         }
 
-        rmsnorm(&x, &self.output_norm, self.cfg.rms_eps, &mut xb);
-        let mut logits = vec![0.0f32; self.cfg.vocab_size];
-        matvec_quant(
-            self.output_proj.gtype,
-            &self.output_proj.bytes,
-            &xb,
-            &mut logits,
-            self.cfg.vocab_size,
-            d,
-            self.threads,
-        )?;
-        Ok(logits)
+        if compute_logits {
+            rmsnorm(&x, &self.output_norm, eps, &mut s.xb);
+            let vocab_threads = if self.cfg.vocab_size >= 32768 {
+                self.threads.max(2).min(4)
+            } else {
+                self.threads
+            };
+            let head_proj = self.output_proj.as_ref().unwrap_or(&self.tok_embeddings);
+            matvec_quant(
+                head_proj.gtype,
+                &head_proj.bytes,
+                &s.xb,
+                &mut s.logits,
+                self.cfg.vocab_size,
+                d,
+                vocab_threads,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn causal_gqa_step(
+        kv: &mut KvCacheStorage,
+        layer: usize,
+        pos: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        hd: usize,
+        kv_dim: usize,
+        kv_mul: usize,
+        q: &[f32],
+        k_in: &[f32],
+        v_in: &[f32],
+        scores: &mut [f32],
+        att_out: &mut [f32],
+    ) {
+        att_out.fill(0.0);
+        let scale = 1.0 / (hd as f32).sqrt();
+        match kv {
+            KvCacheStorage::Q8_0 { k, v, head_bytes } => {
+                let hb = *head_bytes;
+                let row_b = n_kv_heads * hb;
+                let off = pos * row_b;
+                quantize_q8_0_into(&k_in[..kv_dim], &mut k[layer][off..off + row_b]);
+                quantize_q8_0_into(&v_in[..kv_dim], &mut v[layer][off..off + row_b]);
+                for h in 0..n_heads {
+                    let qh = &q[h * hd..(h + 1) * hd];
+                    let kvh = h / kv_mul;
+                    for t in 0..=pos {
+                        let ko = t * row_b + kvh * hb;
+                        scores[t] = vec_dot_q8_0_f32(&k[layer][ko..ko + hb], qh) * scale;
+                    }
+                    softmax_inplace(&mut scores[..=pos]);
+                    let out_h = &mut att_out[h * hd..(h + 1) * hd];
+                    for t in 0..=pos {
+                        let vo = t * row_b + kvh * hb;
+                        accum_weighted_q8_0(scores[t], &v[layer][vo..vo + hb], out_h);
+                    }
+                }
+            }
+            KvCacheStorage::F32 { k, v } => {
+                let kc_off = pos * kv_dim;
+                k[layer][kc_off..kc_off + kv_dim].copy_from_slice(&k_in[..kv_dim]);
+                v[layer][kc_off..kc_off + kv_dim].copy_from_slice(&v_in[..kv_dim]);
+                for h in 0..n_heads {
+                    let qh = &q[h * hd..(h + 1) * hd];
+                    let kvh = h / kv_mul;
+                    for t in 0..=pos {
+                        let ko = t * kv_dim + kvh * hd;
+                        let kh = &k[layer][ko..ko + hd];
+                        let mut dot = 0.0f32;
+                        for i in 0..hd {
+                            dot += qh[i] * kh[i];
+                        }
+                        scores[t] = dot * scale;
+                    }
+                    softmax_inplace(&mut scores[..=pos]);
+                    let out_h = &mut att_out[h * hd..(h + 1) * hd];
+                    for t in 0..=pos {
+                        let a = scores[t];
+                        let vo = t * kv_dim + kvh * hd;
+                        let vh = &v[layer][vo..vo + hd];
+                        for i in 0..hd {
+                            out_h[i] += a * vh[i];
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn generate<F>(
@@ -561,12 +1178,12 @@ impl NativeTransformer {
             &prompt_ids[..]
         };
 
-        let mut logits = Vec::new();
+        let last_p = keep_prompt.len() - 1;
         for (pos, &id) in keep_prompt.iter().enumerate() {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Ok((String::new(), 0));
             }
-            logits = self.forward_token(id, pos)?;
+            self.forward_step(id, pos, pos == last_p)?;
         }
 
         let mut sampler = Sampler::new(cfg.seed);
@@ -580,7 +1197,7 @@ impl NativeTransformer {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 break;
             }
-            let next_id = sampler.sample(&logits, &all_ids, cfg);
+            let next_id = sampler.sample(&self.scratch.logits, &all_ids, cfg);
             if tok.stop_ids.contains(&next_id) {
                 break;
             }
@@ -592,7 +1209,7 @@ impl NativeTransformer {
                 generated_text.push_str(&piece);
             }
             if pos + 1 < max_ctx && gen_count < cfg.max_tokens {
-                logits = self.forward_token(next_id, pos)?;
+                self.forward_step(next_id, pos, true)?;
             }
             pos += 1;
         }

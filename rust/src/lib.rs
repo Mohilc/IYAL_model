@@ -1017,4 +1017,378 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn test_phase1_simd_quant_parity_kv_and_tokenizer() {
+        use model::gguf::GgmlType;
+        use quantization::{
+            accum_weighted_q8_0, dequantize_row, quantize_q8_0_into, vec_dot_q4_k_scalar,
+            vec_dot_q6_k_scalar, vec_dot_q8_0_f32, vec_dot_quant_f32_with_mode,
+        };
+        use tensor::KernelMode;
+
+        // 1. Q4_K AVX2 vs scalar & full dequant dot parity
+        let mut q4k = vec![0u8; 288]; // 512 elements = 2 blocks
+        for b in 0..2 {
+            let blk = &mut q4k[b * 144..(b + 1) * 144];
+            blk[0] = 0x66;
+            blk[1] = 0x2E; // ~0.1
+            blk[2] = 0x00;
+            blk[3] = 0x2C; // small dmin
+            for i in 4..16 {
+                blk[i] = ((i * 7 + b) & 0x3F) as u8;
+            }
+            for i in 16..144 {
+                blk[i] = ((i * 13 + b * 5) & 0xFF) as u8;
+            }
+        }
+        let x: Vec<f32> = (0..512).map(|i| ((i as f32) * 0.017).sin() * 1.4).collect();
+        let f_q4k = dequantize_row(GgmlType::Q4K, &q4k, 512).unwrap();
+        let ref_q4k: f32 = f_q4k.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+        let sc_q4k = vec_dot_q4_k_scalar(&q4k, &x);
+        let simd_q4k = vec_dot_quant_f32_with_mode(GgmlType::Q4K, &q4k, &x, KernelMode::Avx2Fma).unwrap();
+        assert!((ref_q4k - sc_q4k).abs() < 1e-3, "Q4K ref={ref_q4k} sc={sc_q4k}");
+        assert!((sc_q4k - simd_q4k).abs() < 1e-3, "Q4K sc={sc_q4k} simd={simd_q4k}");
+
+        // 2. Q6_K AVX2 vs scalar & full dequant dot parity
+        let mut q6k = vec![0u8; 420]; // 512 elements = 2 blocks
+        for b in 0..2 {
+            let blk = &mut q6k[b * 210..(b + 1) * 210];
+            for i in 0..128 {
+                blk[i] = ((i * 11 + b) & 0xFF) as u8;
+            }
+            for i in 128..192 {
+                blk[i] = ((i * 7 + b) & 0xFF) as u8;
+            }
+            for i in 192..208 {
+                blk[i] = ((i as i8).wrapping_mul(3).wrapping_sub(25)) as u8;
+            }
+            blk[208] = 0x33;
+            blk[209] = 0x30; // ~0.125
+        }
+        let f_q6k = dequantize_row(GgmlType::Q6K, &q6k, 512).unwrap();
+        let ref_q6k: f32 = f_q6k.iter().zip(x.iter()).map(|(a, b)| a * b).sum();
+        let sc_q6k = vec_dot_q6_k_scalar(&q6k, &x);
+        let simd_q6k = vec_dot_quant_f32_with_mode(GgmlType::Q6K, &q6k, &x, KernelMode::Avx2Fma).unwrap();
+        assert!((ref_q6k - sc_q6k).abs() < 1e-3, "Q6K ref={ref_q6k} sc={sc_q6k}");
+        assert!((sc_q6k - simd_q6k).abs() < 1e-3, "Q6K sc={sc_q6k} simd={simd_q6k}");
+
+        // 3. Zero-alloc Q8_0 KV quantize + dot + weighted accumulation
+        let v_src: Vec<f32> = (0..64).map(|i| ((i as f32) - 31.5) * 0.125).collect();
+        let mut q8_buf = vec![0u8; 2 * 34];
+        quantize_q8_0_into(&v_src, &mut q8_buf);
+        let q8_deq = dequantize_row(GgmlType::Q8_0, &q8_buf, 64).unwrap();
+        let q8_ref_dot: f32 = q8_deq.iter().zip(v_src.iter()).map(|(a, b)| a * b).sum();
+        let q8_dot = vec_dot_q8_0_f32(&q8_buf, &v_src);
+        let f32_dot: f32 = v_src.iter().map(|v| v * v).sum();
+        assert!((q8_dot - q8_ref_dot).abs() < 1e-3, "Q8 SIMD vs ref mismatch: {q8_dot} vs {q8_ref_dot}");
+        assert!((q8_dot - f32_dot).abs() / f32_dot < 0.005, "Q8 quant rel error too high: {q8_dot} vs {f32_dot}");
+        let mut acc = vec![0.0f32; 64];
+        accum_weighted_q8_0(0.5, &q8_buf, &mut acc);
+        for i in 0..64 {
+            assert!((acc[i] - 0.5 * q8_deq[i]).abs() < 1e-3, "Q8 accum idx {i}: {} vs {}", acc[i], 0.5 * q8_deq[i]);
+        }
+
+        // 4. Contractions + Qwen3.5 single-digit vs GPT-2 pretokenization + zero-alloc BPE merges
+        let vocab = vec![
+            "<|endoftext|>".into(), // 0
+            "I".into(),             // 1
+            "t".into(),             // 2
+            "'".into(),             // 3
+            "s".into(),             // 4
+            "It".into(),            // 5
+            "'s".into(),            // 6
+            "1".into(),             // 7
+            "2".into(),             // 8
+            "12".into(),            // 9
+            "!".into(),             // 10
+        ];
+        let merges = vec![
+            ("I".into(), "t".into()),
+            ("'".into(), "s".into()),
+            ("1".into(), "2".into()),
+        ];
+        let tok_qwen = tokenizer::BpeTokenizer::from_vocab_and_merges(vocab.clone(), merges.clone(), None, 0)
+            .with_pre_type("qwen35");
+        assert_eq!(tok_qwen.encode("It's12!", false), vec![5, 6, 7, 8, 10]);
+        let tok_gpt2 = tokenizer::BpeTokenizer::from_vocab_and_merges(vocab, merges, None, 0);
+        assert_eq!(tok_gpt2.encode("It's12!", false), vec![5, 6, 9, 10]);
+    }
+
+    #[test]
+    fn test_phase2_noul_contradiction_and_memory_safety() {
+        let tmp = std::env::temp_dir().join("iyal_phase2_noul_mem_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Noul contradiction detection & abstention on conflicting OKF documents
+        let mut rag = rag::LocalRagStore::new();
+        rag.ingest_text(
+            "notes/pin_v1.md",
+            "---\ntype: hardware\ntitle: Fan Pin Spec A\ntags: [fan, relay, gpio]\ntrust: canonical\n---\nRoom1 cooling fan relay uses GPIO 26.",
+        );
+        rag.ingest_text(
+            "notes/pin_v2.md",
+            "---\ntype: hardware\ntitle: Fan Pin Spec B\ntags: [fan, relay, gpio]\ntrust: canonical\n---\nRoom1 cooling fan relay uses GPIO 14.",
+        );
+        let jev_conflict = rag.search_jev("Which GPIO pin controls room1 cooling fan relay?", 2, None);
+        assert!(jev_conflict.contradiction, "Expected contradiction flag, got reason={}", jev_conflict.noul_reason);
+        assert!(!jev_conflict.sufficient);
+        assert!(jev_conflict.abstain);
+
+        let mut sym_eng = AgentEngine::new(BackendKind::Symbolic, Path::new("../models/iyal_router_model.json"), Some(&tmp));
+        sym_eng.rag.ingest_text(
+            "notes/pin_v1.md",
+            "---\ntype: hardware\ntitle: Fan Pin Spec A\ntags: [fan, relay, gpio]\ntrust: canonical\n---\nRoom1 cooling fan relay uses GPIO 26.",
+        );
+        sym_eng.rag.ingest_text(
+            "notes/pin_v2.md",
+            "---\ntype: hardware\ntitle: Fan Pin Spec B\ntags: [fan, relay, gpio]\ntrust: canonical\n---\nRoom1 cooling fan relay uses GPIO 14.",
+        );
+        let sym_ans = sym_eng.run("Which GPIO pin controls room1 cooling fan relay?");
+        assert!(sym_ans.final_answer.contains("Noul Conflict"), "Got answer: {}", sym_ans.final_answer);
+
+        // 2. MemoryStore secret guard, delete action, persistence & query-relevance filtering
+        let mut mem = memory::MemoryStore::load(tmp.join("mem.json"));
+        assert!(mem.save_fact("api_key", "secret-val").is_err());
+        assert!(mem.save_fact("token_note", "sk-proj-abcdef1234567890").is_err());
+        assert!(mem.save_fact("wifi_password", "hunter222").is_err());
+        assert!(mem.facts.is_empty());
+
+        for i in 0..14 {
+            mem.save_fact(&format!("aaa_filler_{i:02}"), &format!("value_{i}")).unwrap();
+        }
+        mem.save_fact("board_pin", "GPIO_26").unwrap();
+        let rel = mem.relevant_facts_map("What is my board pin?", 6);
+        assert_eq!(rel.get("board_pin").map(String::as_str), Some("GPIO_26"));
+
+        let secret_res = sym_eng.run("Remember my api_key is sk-proj-secret123456");
+        assert!(secret_res.final_answer.contains("rejected") || secret_res.final_answer.contains("sensitive"));
+
+        sym_eng.run("Remember my city is Kochi.");
+        assert_eq!(sym_eng.memory.get_fact("city"), Some("Kochi"));
+        let del_res = sym_eng.run("Forget my city.");
+        assert!(del_res.final_answer.contains("Deleted city"));
+        assert_eq!(sym_eng.memory.get_fact("city"), None);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn write_synthetic_qwen35_gguf(path: &Path, vocab: &[&str]) {
+        let dim = 32usize;
+        let n_heads = 2usize;
+        let n_kv = 1usize;
+        let hd = 32usize;
+        let ff = 64usize;
+        let sv = 16usize;
+        let nk = 2usize;
+        let nv = 2usize;
+        let conv_k = 4usize;
+        let ssm_inner = nv * sv; // 32
+        let conv_dim = (nk * sv) * 2 + ssm_inner; // 32*2 + 32 = 96
+
+        let mut out = Vec::new();
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        let push_kv_str = |buf: &mut Vec<u8>, k: &str, v: &str| {
+            push_str(buf, k);
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            push_str(buf, v);
+        };
+        let push_kv_u32 = |buf: &mut Vec<u8>, k: &str, v: u32| {
+            push_str(buf, k);
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+        let push_kv_f32 = |buf: &mut Vec<u8>, k: &str, v: f32| {
+            push_str(buf, k);
+            buf.extend_from_slice(&6u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        };
+
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b
+        };
+        let make_weights = |rows: usize, cols: usize, scale: f32, seed_off: usize| -> (u32, Vec<u8>) {
+            let vals: Vec<f32> = (0..rows * cols)
+                .map(|idx| ((((idx + seed_off) % 19) as f32) - 9.0) * scale)
+                .collect();
+            if cols % 32 == 0 {
+                (8u32, quantization::quantize_q8_0(&vals))
+            } else {
+                (0u32, f32_bytes(&vals))
+            }
+        };
+        let ones_f32 = |n: usize| f32_bytes(&vec![1.0f32; n]);
+        let vals_f32 = |n: usize, v: f32| f32_bytes(&vec![v; n]);
+
+        let (emb_t, emb_b) = make_weights(vocab.len(), dim, 0.06, 1);
+        let (qkvz_t, qkvz_b) = make_weights(conv_dim + ssm_inner, dim, 0.03, 3);
+        let (ba_t, ba_b) = make_weights(nv * 2, dim, 0.02, 5);
+        let (sout_t, sout_b) = make_weights(dim, ssm_inner, 0.03, 7);
+        let (wq0_t, wq0_b) = make_weights(n_heads * hd * 2, dim, 0.03, 11);
+        let (wk0_t, wk0_b) = make_weights(n_kv * hd, dim, 0.03, 13);
+        let (wv0_t, wv0_b) = make_weights(n_kv * hd, dim, 0.03, 17);
+        let (wo0_t, wo0_b) = make_weights(dim, n_heads * hd, 0.03, 19);
+        let (wg_t, wg_b) = make_weights(ff, dim, 0.02, 23);
+        let (wu_t, wu_b) = make_weights(ff, dim, 0.02, 29);
+        let (wd_t, wd_b) = make_weights(dim, ff, 0.02, 31);
+
+        let specs: Vec<(&str, Vec<u64>, u32, Vec<u8>)> = vec![
+            ("token_embd.weight", vec![dim as u64, vocab.len() as u64], emb_t, emb_b),
+            ("output_norm.weight", vec![dim as u64], 0, ones_f32(dim)),
+            // Layer 0: DeltaNet
+            ("blk.0.attn_norm.weight", vec![dim as u64], 0, ones_f32(dim)),
+            ("blk.0.attn_qkv_gate.weight", vec![dim as u64, (conv_dim + ssm_inner) as u64], qkvz_t, qkvz_b),
+            ("blk.0.ssm_conv1d.weight", vec![conv_k as u64, conv_dim as u64], 0, vals_f32(conv_k * conv_dim, 0.05)),
+            ("blk.0.ssm_beta_alpha.weight", vec![dim as u64, (nv * 2) as u64], ba_t, ba_b),
+            ("blk.0.ssm_a", vec![nv as u64], 0, vals_f32(nv, -0.5)),
+            ("blk.0.ssm_dt.bias", vec![nv as u64], 0, vals_f32(nv, 0.1)),
+            ("blk.0.ssm_norm.weight", vec![sv as u64], 0, ones_f32(sv)),
+            ("blk.0.ssm_out.weight", vec![ssm_inner as u64, dim as u64], sout_t, sout_b),
+            ("blk.0.post_attention_norm.weight", vec![dim as u64], 0, ones_f32(dim)),
+            ("blk.0.ffn_gate.weight", vec![dim as u64, ff as u64], wg_t, wg_b.clone()),
+            ("blk.0.ffn_up.weight", vec![dim as u64, ff as u64], wu_t, wu_b.clone()),
+            ("blk.0.ffn_down.weight", vec![ff as u64, dim as u64], wd_t, wd_b.clone()),
+            // Layer 1: Full Gated Attention + Partial RoPE
+            ("blk.1.attn_norm.weight", vec![dim as u64], 0, ones_f32(dim)),
+            ("blk.1.attn_q.weight", vec![dim as u64, (n_heads * hd * 2) as u64], wq0_t, wq0_b),
+            ("blk.1.attn_k.weight", vec![dim as u64, (n_kv * hd) as u64], wk0_t, wk0_b),
+            ("blk.1.attn_v.weight", vec![dim as u64, (n_kv * hd) as u64], wv0_t, wv0_b),
+            ("blk.1.attn_q_norm.weight", vec![hd as u64], 0, ones_f32(hd)),
+            ("blk.1.attn_k_norm.weight", vec![hd as u64], 0, ones_f32(hd)),
+            ("blk.1.attn_output.weight", vec![(n_heads * hd) as u64, dim as u64], wo0_t, wo0_b),
+            ("blk.1.post_attention_norm.weight", vec![dim as u64], 0, ones_f32(dim)),
+            ("blk.1.ffn_gate.weight", vec![dim as u64, ff as u64], wg_t, wg_b),
+            ("blk.1.ffn_up.weight", vec![dim as u64, ff as u64], wu_t, wu_b),
+            ("blk.1.ffn_down.weight", vec![ff as u64, dim as u64], wd_t, wd_b),
+        ];
+
+        out.extend_from_slice(b"GGUF");
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(specs.len() as u64).to_le_bytes());
+        out.extend_from_slice(&25u64.to_le_bytes()); // KV count
+
+        push_kv_str(&mut out, "general.architecture", "qwen35");
+        push_kv_str(&mut out, "general.name", "Qwen35-Hybrid-Test");
+        push_kv_str(&mut out, "general.license", "Apache-2.0");
+        push_kv_u32(&mut out, "qwen35.block_count", 3); // 2 trunk + 1 MTP
+        push_kv_u32(&mut out, "qwen35.nextn_predict_layers", 1);
+        push_kv_u32(&mut out, "qwen35.embedding_length", dim as u32);
+        push_kv_u32(&mut out, "qwen35.attention.head_count", n_heads as u32);
+        push_kv_u32(&mut out, "qwen35.attention.head_count_kv", n_kv as u32);
+        push_kv_u32(&mut out, "qwen35.attention.key_length", hd as u32);
+        push_kv_u32(&mut out, "qwen35.attention.value_length", hd as u32);
+        push_kv_u32(&mut out, "qwen35.feed_forward_length", ff as u32);
+        push_kv_u32(&mut out, "qwen35.context_length", 64);
+        push_kv_f32(&mut out, "qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+        push_kv_f32(&mut out, "qwen35.rope.freq_base", 1000000.0);
+        push_kv_u32(&mut out, "qwen35.rope.dimension_count", 16);
+        push_kv_u32(&mut out, "qwen35.ssm.conv_kernel", conv_k as u32);
+        push_kv_u32(&mut out, "qwen35.ssm.state_size", sv as u32);
+        push_kv_u32(&mut out, "qwen35.ssm.group_count", nk as u32);
+        push_kv_u32(&mut out, "qwen35.ssm.time_step_rank", nv as u32);
+        push_kv_u32(&mut out, "qwen35.ssm.inner_size", ssm_inner as u32);
+        push_kv_str(&mut out, "tokenizer.ggml.pre", "qwen35");
+        push_kv_u32(&mut out, "tokenizer.ggml.eos_token_id", 2);
+
+        push_str(&mut out, "tokenizer.ggml.tokens");
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(vocab.len() as u64).to_le_bytes());
+        for &tok in vocab {
+            push_str(&mut out, tok);
+        }
+
+        let merges = ["h e", "he l", "hel l", "hell o"];
+        push_str(&mut out, "tokenizer.ggml.merges");
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&8u32.to_le_bytes());
+        out.extend_from_slice(&(merges.len() as u64).to_le_bytes());
+        for &m in &merges {
+            push_str(&mut out, m);
+        }
+
+        // Write recurrent_layers array explicitly? No, KV count=25 matches 24 above + recurrent_layers below.
+        push_str(&mut out, "qwen35.attention.recurrent_layers");
+        out.extend_from_slice(&9u32.to_le_bytes());
+        out.extend_from_slice(&7u32.to_le_bytes()); // BOOL array! Tests bool array parsing too!
+        out.extend_from_slice(&3u64.to_le_bytes());
+        out.extend_from_slice(&[1u8, 0u8, 0u8]);
+
+        let mut rel_off = 0u64;
+        for (name, dims, tid, data) in &specs {
+            push_str(&mut out, name);
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                out.extend_from_slice(&d.to_le_bytes());
+            }
+            out.extend_from_slice(&tid.to_le_bytes());
+            out.extend_from_slice(&rel_off.to_le_bytes());
+            rel_off = model::gguf::align_up(rel_off + data.len() as u64, 32).unwrap();
+        }
+        let aligned_hdr = model::gguf::align_up(out.len() as u64, 32).unwrap() as usize;
+        out.resize(aligned_hdr, 0);
+        for (_, _, _, data) in specs {
+            out.extend_from_slice(&data);
+            let aligned_len = model::gguf::align_up(out.len() as u64, 32).unwrap() as usize;
+            out.resize(aligned_len, 0);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn test_phase3_qwen35_hybrid_deltanet_and_iyal_parity() {
+        let tmp = std::env::temp_dir().join("iyal_phase3_qwen35_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let vocab = ["<unk>", "h", "<|endoftext|>", "e", "l", "o", "he", "hel", "hell", "hello", "!", "world"];
+        let gguf_path = tmp.join("qwen35_tiny.gguf");
+        write_synthetic_qwen35_gguf(&gguf_path, &vocab);
+
+        let (mut m_gguf, t_gguf) = inference::NativeTransformer::load_from_path(&gguf_path, 2, Some(32)).unwrap();
+        assert_eq!(m_gguf.cfg.architecture, "qwen35");
+        assert_eq!(m_gguf.cfg.n_layers, 2); // MTP block excluded
+        assert_eq!(m_gguf.cfg.head_dim, 32);
+        assert_eq!(m_gguf.cfg.rope_dim, 16);
+        assert_eq!(m_gguf.cfg.recurrent_layers, vec![true, false]);
+
+        let logits_g = m_gguf.forward_token(1, 0).unwrap();
+        assert_eq!(logits_g.len(), vocab.len());
+        assert!(logits_g.iter().all(|v| v.is_finite()));
+
+        let samp = inference::SamplingConfig { temperature: 0.0, max_tokens: 4, ..Default::default() };
+        let (out_g, cnt_g) = m_gguf.generate(&t_gguf, "hello!", &samp, None, |_| {}).unwrap();
+        assert!(cnt_g > 0);
+        assert!(!out_g.is_empty());
+
+        let iyal_path = tmp.join("qwen35_tiny.iyal");
+        compiler::compile_gguf_to_iyal(&gguf_path, &iyal_path, compiler::IyalProfile::Optimized, None).unwrap();
+        compiler::verify_iyal(&iyal_path).unwrap();
+
+        let (mut m_iyal, t_iyal) = inference::NativeTransformer::load_from_path(&iyal_path, 2, Some(32)).unwrap();
+        assert_eq!(m_iyal.cfg.recurrent_layers, vec![true, false]);
+        assert_eq!(m_iyal.cfg.head_dim, 32);
+        let logits_i = m_iyal.forward_token(1, 0).unwrap();
+        for (idx, (&a, &b)) in logits_g.iter().zip(logits_i.iter()).enumerate() {
+            assert!((a - b).abs() < 1e-4, "Logit parity idx {idx}: gguf={a} iyal={b}");
+        }
+        let (out_i, cnt_i) = m_iyal.generate(&t_iyal, "hello!", &samp, None, |_| {}).unwrap();
+        assert_eq!(cnt_i, cnt_g);
+        assert_eq!(out_i, out_g);
+
+        // Negative path: corrupt magic rejects cleanly
+        let bad = tmp.join("bad.iyal");
+        std::fs::write(&bad, b"BADMAGIC").unwrap();
+        assert!(inference::NativeTransformer::load_from_path(&bad, 1, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

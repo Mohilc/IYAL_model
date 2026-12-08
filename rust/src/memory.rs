@@ -98,15 +98,101 @@ impl MemoryStore {
         }
     }
 
-    pub fn save_fact(&mut self, key: &str, value: &str) {
+    pub fn is_sensitive_secret(key: &str, value: &str) -> Option<&'static str> {
+        let k_low = key.trim().to_lowercase();
+        for pat in [
+            "password",
+            "passwd",
+            "api_key",
+            "apikey",
+            "secret",
+            "private_key",
+            "access_token",
+            "auth_token",
+            "bearer",
+        ] {
+            if k_low.contains(pat) {
+                return Some("sensitive key name");
+            }
+        }
+        let v_trim = value.trim();
+        let v_low = v_trim.to_lowercase();
+        if (v_low.starts_with("sk-") && v_trim.len() >= 12)
+            || v_trim.starts_with("ghp_")
+            || v_trim.starts_with("github_pat_")
+            || v_trim.starts_with("AIza")
+            || v_trim.starts_with("AKIA")
+            || v_trim.starts_with("xoxb-")
+            || v_low.contains("-----begin ")
+        {
+            return Some("credential or token pattern");
+        }
+        None
+    }
+
+    pub fn save_fact(&mut self, key: &str, value: &str) -> Result<(), String> {
+        if let Some(reason) = Self::is_sensitive_secret(key, value) {
+            return Err(format!(
+                "Refusing to store sensitive credential ({reason}) in plaintext memory."
+            ));
+        }
         let clean_k: String = key.trim().to_lowercase().replace(' ', "_").chars().take(64).collect();
+        if clean_k.is_empty() || value.trim().is_empty() {
+            return Err("Both non-empty key and value are required.".into());
+        }
         self.facts.insert(clean_k, value.trim().to_string());
         self.persist();
+        Ok(())
+    }
+
+    pub fn delete_fact(&mut self, key: &str) -> bool {
+        let clean_k: String = key.trim().to_lowercase().replace(' ', "_").chars().take(64).collect();
+        let removed = self.facts.remove(&clean_k).is_some();
+        if removed {
+            self.persist();
+        }
+        removed
     }
 
     pub fn get_fact(&self, key: &str) -> Option<&str> {
         let clean_k: String = key.trim().to_lowercase().replace(' ', "_").chars().take(64).collect();
         self.facts.get(&clean_k).map(String::as_str)
+    }
+
+    pub fn relevant_facts_map(&self, query: &str, limit: usize) -> BTreeMap<String, String> {
+        if self.facts.len() <= limit {
+            return self.facts.clone();
+        }
+        let q_words: Vec<String> = query
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|w| w.len() >= 2)
+            .map(str::to_string)
+            .collect();
+        let mut ranked: Vec<(usize, &String, &String)> = self
+            .facts
+            .iter()
+            .map(|(k, v)| {
+                let k_low = k.to_lowercase();
+                let v_low = v.to_lowercase();
+                let mut score = 0usize;
+                for w in &q_words {
+                    if k_low.contains(w.as_str()) {
+                        score += 3;
+                    }
+                    if v_low.contains(w.as_str()) {
+                        score += 2;
+                    }
+                }
+                (score, k, v)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        ranked
+            .into_iter()
+            .take(limit)
+            .map(|(_, k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 
     pub fn add_turn(&mut self, session_id: &str, role: &str, content: &str) {

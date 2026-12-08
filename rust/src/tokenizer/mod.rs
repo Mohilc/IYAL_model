@@ -85,9 +85,10 @@ impl Utf8StreamDecoder {
 #[derive(Debug, Clone)]
 pub struct BpeTokenizer {
     pub model_kind: String,
+    pub pre_type: String,
     pub vocab: Vec<String>,
     pub token_to_id: HashMap<String, u32>,
-    pub merges: HashMap<(String, String), usize>,
+    pub merges: HashMap<String, usize>,
     pub special_tokens: Vec<(String, u32)>,
     pub bos_id: Option<u32>,
     pub eos_id: u32,
@@ -106,6 +107,10 @@ impl BpeTokenizer {
         let model_kind = gguf
             .meta_str("tokenizer.ggml.model")
             .unwrap_or("gpt2")
+            .to_string();
+        let pre_type = gguf
+            .meta_str("tokenizer.ggml.pre")
+            .unwrap_or("default")
             .to_string();
 
         let mut token_to_id = HashMap::with_capacity(vocab.len());
@@ -130,7 +135,7 @@ impl BpeTokenizer {
             merges.reserve(m_arr.len());
             for (rank, m) in m_arr.iter().enumerate() {
                 if let Some((a, b)) = m.split_once(' ') {
-                    merges.insert((a.to_string(), b.to_string()), rank);
+                    merges.insert(format!("{a}\0{b}"), rank);
                 }
             }
         }
@@ -162,6 +167,7 @@ impl BpeTokenizer {
 
         Ok(Self {
             model_kind,
+            pre_type,
             vocab,
             token_to_id,
             merges,
@@ -187,12 +193,13 @@ impl BpeTokenizer {
         }
         special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         let mut merges = HashMap::with_capacity(merges_list.len());
-        for (rank, pair) in merges_list.into_iter().enumerate() {
-            merges.insert(pair, rank);
+        for (rank, (a, b)) in merges_list.into_iter().enumerate() {
+            merges.insert(format!("{a}\0{b}"), rank);
         }
         let (b2u, u2b) = build_byte_to_unicode();
         Self {
             model_kind: "gpt2".into(),
+            pre_type: "default".into(),
             vocab,
             token_to_id,
             merges,
@@ -206,6 +213,12 @@ impl BpeTokenizer {
         }
     }
 
+    #[allow(dead_code)]
+    pub fn with_pre_type(mut self, pre: &str) -> Self {
+        self.pre_type = pre.to_string();
+        self
+    }
+
     fn bpe_piece(&self, piece_bytes: &[u8]) -> Vec<String> {
         let mut word: Vec<String> = piece_bytes
             .iter()
@@ -214,12 +227,16 @@ impl BpeTokenizer {
         if word.len() <= 1 || self.merges.is_empty() {
             return word;
         }
+        let mut pair_buf = String::with_capacity(64);
         loop {
             let mut best_rank = usize::MAX;
             let mut best_idx = None;
             for i in 0..word.len() - 1 {
-                // Avoid cloning when looking up pair rank if possible:
-                if let Some(&r) = self.merges.get(&(word[i].clone(), word[i + 1].clone())) {
+                pair_buf.clear();
+                pair_buf.push_str(&word[i]);
+                pair_buf.push('\0');
+                pair_buf.push_str(&word[i + 1]);
+                if let Some(&r) = self.merges.get(pair_buf.as_str()) {
                     if r < best_rank {
                         best_rank = r;
                         best_idx = Some(i);
@@ -227,9 +244,8 @@ impl BpeTokenizer {
                 }
             }
             let Some(i) = best_idx else { break };
-            let merged = format!("{}{}", word[i], word[i + 1]);
-            word[i] = merged;
-            word.remove(i + 1);
+            let second = word.remove(i + 1);
+            word[i].push_str(&second);
             if word.len() == 1 {
                 break;
             }
@@ -237,13 +253,32 @@ impl BpeTokenizer {
         word
     }
 
-    fn pretokenize_gpt2(text: &str) -> Vec<&str> {
-        // Lightweight Unicode-safe chunker grouping letters/numbers/punctuation cleanly with optional leading space.
+    fn match_contraction(bytes: &[u8], i: usize) -> Option<usize> {
+        if bytes.get(i).copied() != Some(b'\'') {
+            return None;
+        }
+        let b1 = bytes.get(i + 1).copied()?.to_ascii_lowercase();
+        let b2 = bytes.get(i + 2).copied().map(|c| c.to_ascii_lowercase());
+        match (b1, b2) {
+            (b'r', Some(b'e')) | (b'v', Some(b'e')) | (b'l', Some(b'l')) => Some(3),
+            (b's', _) | (b't', _) | (b'm', _) | (b'd', _) => Some(2),
+            _ => None,
+        }
+    }
+
+    fn pretokenize<'a>(&self, text: &'a str) -> Vec<&'a str> {
+        // Hardware-light Unicode chunker matching GPT-2 / Qwen2 / Qwen3.5 contractions, words, digits, and whitespace.
+        let single_digits = self.pre_type.starts_with("qwen") || self.pre_type.contains("llama3");
         let mut slices = Vec::new();
         let bytes = text.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
             let start = i;
+            if let Some(clen) = Self::match_contraction(bytes, i) {
+                i += clen;
+                slices.push(&text[start..i]);
+                continue;
+            }
             let ch = text[i..].chars().next().unwrap();
             if ch == ' ' {
                 let next_i = i + ch.len_utf8();
@@ -254,6 +289,11 @@ impl BpeTokenizer {
                         while i < text.len() && text[i..].chars().next().is_some_and(char::is_alphabetic) {
                             i += text[i..].chars().next().unwrap().len_utf8();
                         }
+                        slices.push(&text[start..i]);
+                        continue;
+                    }
+                    if !nch.is_whitespace() && !nch.is_ascii_digit() && Self::match_contraction(bytes, next_i).is_none() {
+                        i = next_i + nch.len_utf8();
                         slices.push(&text[start..i]);
                         continue;
                     }
@@ -268,8 +308,12 @@ impl BpeTokenizer {
                 }
                 slices.push(&text[start..i]);
             } else if ch.is_ascii_digit() {
-                while i < text.len() && text[i..].chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                if single_digits {
                     i += 1;
+                } else {
+                    while i < text.len() && text[i..].chars().next().is_some_and(|c| c.is_ascii_digit()) && (i - start) < 3 {
+                        i += 1;
+                    }
                 }
                 slices.push(&text[start..i]);
             } else if ch == '\n' || ch == '\r' || ch == '\t' {
@@ -313,7 +357,7 @@ impl BpeTokenizer {
                 .min()
                 .unwrap_or(text.len());
             let segment = &text[pos..next_sp];
-            for chunk in Self::pretokenize_gpt2(segment) {
+            for chunk in self.pretokenize(segment) {
                 for tok_str in self.bpe_piece(chunk.as_bytes()) {
                     if let Some(&id) = self.token_to_id.get(&tok_str) {
                         ids.push(id);

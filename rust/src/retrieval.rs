@@ -294,13 +294,29 @@ impl ConfidenceGatedRetriever {
             JevDecision {
                 sufficient: false,
                 confidence: 0.0,
+                coverage: 0.0,
+                contradiction: false,
+                abstain: true,
+                noul_reason: "empty_rag".into(),
                 doc_type: "general".into(),
                 hits: Vec::new(),
             }
         };
 
+        if jev.contradiction {
+            return RetrievalOutcome {
+                used_external: false,
+                source_label: "noul_conflict".into(),
+                local_confidence: jev.confidence,
+                threshold: self.local_confidence_threshold,
+                jev,
+                external_docs: Vec::new(),
+                ingested_chunks: 0,
+            };
+        }
+
         // Threshold met locally: return local context with ZERO external network/feed calls.
-        if jev.confidence >= self.local_confidence_threshold && !jev.hits.is_empty() {
+        if jev.sufficient && jev.confidence >= self.local_confidence_threshold && !jev.hits.is_empty() {
             return RetrievalOutcome {
                 used_external: false,
                 source_label: "local_okf".into(),
@@ -386,6 +402,21 @@ impl ConfidenceGatedRetriever {
 }
 
 pub fn format_context_block(outcome: &RetrievalOutcome) -> Option<(String, Option<String>)> {
+    if outcome.jev.contradiction {
+        let mut block = format!(
+            "\n\n[Noul Conflict Warning | reason={} | action=ABSTAIN_OR_VERIFY]",
+            outcome.jev.noul_reason
+        );
+        for h in &outcome.jev.hits {
+            let short: String = h.snippet.chars().take(180).collect();
+            block.push_str(&format!("\n- ({}: {}) {}", h.okf_type, h.title, short));
+        }
+        let fb = Some(format!(
+            "[Noul Conflict Detected] Conflicting local facts found: {}. Please verify before acting.",
+            outcome.jev.noul_reason
+        ));
+        return Some((block, fb));
+    }
     if outcome.used_external && !outcome.external_docs.is_empty() {
         let mut block = format!(
             "\n\n[External Real-Time Context | source={} | local_conf={:.2} < {:.2}]",

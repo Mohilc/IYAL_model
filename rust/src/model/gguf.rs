@@ -257,6 +257,18 @@ impl GgufModelInfo {
             .and_then(GgufMetaValue::as_f64)
     }
 
+    pub fn meta_i64_array(&self, suffix: &str) -> Option<&[i64]> {
+        match self
+            .metadata
+            .get(&format!("{}.{suffix}", self.architecture))
+            .or_else(|| self.metadata.get(suffix))
+        {
+            Some(GgufMetaValue::IntArray(v)) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn meta_str(&self, key: &str) -> Option<&str> {
         self.metadata.get(key).and_then(GgufMetaValue::as_str)
     }
@@ -385,13 +397,14 @@ fn read_meta_value(r: &mut BufReader<File>, vtype: u32, key: &str, load_vocab_ar
                     }
                     Ok(GgufMetaValue::FloatArray(arr))
                 }
-                0..=5 | 10 | 11 => {
+                0..=5 | 7 | 10 | 11 => {
                     let mut arr = Vec::with_capacity(len as usize);
                     for _ in 0..len {
                         let mv = read_meta_value(r, elem_type, key, false)?;
                         match mv {
                             GgufMetaValue::Uint(u) => arr.push(u as i64),
                             GgufMetaValue::Int(i) => arr.push(i),
+                            GgufMetaValue::Bool(b) => arr.push(if b { 1 } else { 0 }),
                             _ => {}
                         }
                     }

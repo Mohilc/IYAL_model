@@ -473,7 +473,7 @@ pub fn handle_model_cli(args: &[String], data_dir: &Path) -> i32 {
             let t0 = Instant::now();
             let caps = CpuFeatures::detect();
             println!("CPU Features: {}", caps.summary());
-            match NativeTransformer::load_from_path(&p, detect_device().physical_cores.max(1), Some(512)) {
+            match NativeTransformer::load_from_path(&p, detect_device().logical_cores.clamp(1, 4), Some(512)) {
                 Ok((mut model, tok)) => {
                     let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let t_gen = Instant::now();

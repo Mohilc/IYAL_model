@@ -40,8 +40,82 @@ pub struct RagHit {
 pub struct JevDecision {
     pub sufficient: bool,
     pub confidence: f64,
+    pub coverage: f64,
+    pub contradiction: bool,
+    pub abstain: bool,
+    pub noul_reason: String,
     pub doc_type: String,
     pub hits: Vec<RagHit>,
+}
+
+fn extract_fact_numbers(text: &str, query_tokens: &[String]) -> Vec<String> {
+    let mut nums = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            // Skip digits glued to letters like "room1" or "esp32" when already part of entity identifiers.
+            let prev_alpha = i > 0 && b[i - 1].is_ascii_alphabetic();
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_digit() || (b[i] == b'.' && i + 1 < b.len() && b[i + 1].is_ascii_digit())) {
+                i += 1;
+            }
+            if !prev_alpha {
+                let s = text[start..i].to_string();
+                if !query_tokens.iter().any(|qt| qt == &s) && !nums.contains(&s) {
+                    nums.push(s);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    nums
+}
+
+fn detect_hit_contradiction(q_tokens: &[String], h1: &RagHit, h2: &RagHit) -> Option<String> {
+    let t1_all = format!("{} {}", h1.title, h1.snippet);
+    let t2_all = format!("{} {}", h2.title, h2.snippet);
+    let tok1 = tokenize_content(&t1_all);
+    let tok2 = tokenize_content(&t2_all);
+    let shared_q = q_tokens
+        .iter()
+        .filter(|qt| tok1.contains(*qt) && tok2.contains(*qt))
+        .count();
+    if shared_q < 2 {
+        return None;
+    }
+
+    let n1 = extract_fact_numbers(&h1.snippet, q_tokens);
+    let n2 = extract_fact_numbers(&h2.snippet, q_tokens);
+    if !n1.is_empty() && !n2.is_empty() && n1 != n2 {
+        let overlap = n1.iter().filter(|x| n2.contains(x)).count();
+        if overlap == 0 {
+            return Some(format!(
+                "Conflicting numeric facts ({:?} vs {:?}) across '{}' and '{}'",
+                n1, n2, h1.title, h2.title
+            ));
+        }
+    }
+
+    const OPPOSITES: [(&str, &str); 5] = [
+        ("enabled", "disabled"),
+        ("active", "inactive"),
+        ("allow", "deny"),
+        ("open", "closed"),
+        ("required", "optional"),
+    ];
+    for (a, b) in OPPOSITES {
+        if (tok1.iter().any(|t| t == a) && tok2.iter().any(|t| t == b))
+            || (tok1.iter().any(|t| t == b) && tok2.iter().any(|t| t == a))
+        {
+            return Some(format!(
+                "Conflicting state ({a}/{b}) across '{}' and '{}'",
+                h1.title, h2.title
+            ));
+        }
+    }
+    None
 }
 
 /// Parse optional OKF YAML frontmatter (`--- ... ---`) and return (OkfMeta, body_without_frontmatter).
@@ -364,10 +438,45 @@ impl LocalRagStore {
             .collect();
 
         scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(top_k.max(1));
+        scored.truncate(top_k.max(2).max(1));
 
         let confidence = scored.first().map(|h| h.score).unwrap_or(0.0);
-        let sufficient = confidence >= 0.56;
+        let coverage = if let Some(top) = scored.first() {
+            let top_tokens = tokenize_content(&format!("{} {}", top.title, top.snippet));
+            if q_tokens.is_empty() {
+                1.0
+            } else {
+                let matched = q_tokens.iter().filter(|t| top_tokens.contains(*t)).count();
+                ((matched as f64) / (q_tokens.len() as f64) * 10000.0).round() / 10000.0
+            }
+        } else {
+            0.0
+        };
+
+        let mut conflict_reason: Option<String> = None;
+        if let Some(first) = scored.first() {
+            for other in scored.iter().skip(1) {
+                if other.score < 0.45 {
+                    continue;
+                }
+                if let Some(reason) = detect_hit_contradiction(&q_tokens, first, other) {
+                    conflict_reason = Some(reason);
+                    break;
+                }
+            }
+        }
+        scored.truncate(top_k.max(1));
+
+        let contradiction = conflict_reason.is_some();
+        let sufficient = !contradiction && confidence >= 0.56 && (coverage >= 0.25 || q_tokens.is_empty());
+        let abstain = !sufficient;
+        let noul_reason = if let Some(r) = conflict_reason {
+            r
+        } else if sufficient {
+            "verified".to_string()
+        } else {
+            "insufficient_evidence".to_string()
+        };
         let doc_type = scored
             .first()
             .map(|h| h.okf_type.clone())
@@ -376,6 +485,10 @@ impl LocalRagStore {
         JevDecision {
             sufficient,
             confidence,
+            coverage,
+            contradiction,
+            abstain,
+            noul_reason,
             doc_type,
             hits: scored,
         }

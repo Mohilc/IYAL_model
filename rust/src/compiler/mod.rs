@@ -136,6 +136,63 @@ pub fn auto_optimize_hardware(gguf: &GgufModelInfo) -> OptimizationProfile {
         }
     }
 
+    // Quantized Q4_K kernel benchmark on native CPU
+    let q4_row_bytes = (cols / 256) * 144;
+    let mut q4_w = vec![0u8; rows * q4_row_bytes];
+    for r in 0..rows {
+        let off = r * q4_row_bytes;
+        q4_w[off] = 0x00;
+        q4_w[off + 1] = 0x3C; // f16 1.0
+        q4_w[off + 4] = 1;
+        q4_w[off + 16] = ((r & 7) as u8) | 0x10;
+    }
+    for (q_mode, q_label) in [
+        (KernelMode::Scalar, "q4k-scalar-1t"),
+        (KernelMode::Avx2Fma, "q4k-avx2-1t"),
+    ] {
+        if q_mode == KernelMode::Avx2Fma && !(caps.avx2 && caps.fma) {
+            continue;
+        }
+        let t0 = Instant::now();
+        for _ in 0..12 {
+            let _ = crate::tensor::matvec_quant_with_mode(
+                crate::model::gguf::GgmlType::Q4K,
+                &q4_w,
+                &x,
+                &mut out,
+                rows,
+                cols,
+                1,
+                q_mode,
+            );
+        }
+        let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+        results.push((1, q_label, ms));
+    }
+    if caps.avx2 && caps.fma && dev.logical_cores >= 2 {
+        let v_rows = 4096usize;
+        let mut q4_v = vec![0u8; v_rows * q4_row_bytes];
+        for r in 0..v_rows {
+            q4_v[r * q4_row_bytes + 1] = 0x3C;
+        }
+        let mut v_out = vec![0.0f32; v_rows];
+        for (vt, vlabel) in [(1usize, "q4k-vocab4k-1t"), (dev.logical_cores.min(2), "q4k-vocab4k-2t")] {
+            let t0 = Instant::now();
+            let _ = crate::tensor::matvec_quant_with_mode(
+                crate::model::gguf::GgmlType::Q4K,
+                &q4_v,
+                &x,
+                &mut v_out,
+                v_rows,
+                cols,
+                vt,
+                KernelMode::Avx2Fma,
+            );
+            let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+            results.push((vt, vlabel, ms));
+        }
+    }
+
     let train_ctx = gguf.meta_u64("context_length").unwrap_or(2048) as usize;
     let ctx_len = if dev.available_ram_gb < 1.5 {
         train_ctx.min(1024)
@@ -187,10 +244,33 @@ pub fn compile_gguf_to_iyal(
     let n_embd = gguf.meta_u64("embedding_length").unwrap_or(0);
     let n_heads = gguf.meta_u64("attention.head_count").unwrap_or(0);
     let n_kv_heads = gguf.meta_u64("attention.head_count_kv").unwrap_or(0);
+    let head_dim = gguf
+        .meta_u64("attention.key_length")
+        .unwrap_or_else(|| if n_heads > 0 { n_embd / n_heads } else { 0 });
     let ff_len = gguf.meta_u64("feed_forward_length").unwrap_or(0);
     let ctx_max = gguf.meta_u64("context_length").unwrap_or(2048);
     let eps = gguf.meta_f64("attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
     let rope_theta = gguf.meta_f64("rope.freq_base").unwrap_or(10000.0);
+    let rope_dim = gguf.meta_u64("rope.dimension_count").unwrap_or(head_dim);
+    let rope_sections = gguf
+        .meta_i64_array("rope.dimension_sections")
+        .unwrap_or(&[])
+        .iter()
+        .map(|&v| JsonValue::Number(v as f64))
+        .collect::<Vec<_>>();
+    let full_attention_interval = gguf.meta_u64("attention.full_attention_interval").unwrap_or(0);
+    let nextn_predict_layers = gguf.meta_u64("nextn_predict_layers").unwrap_or(0);
+    let recurrent_layers = gguf
+        .meta_i64_array("attention.recurrent_layers")
+        .unwrap_or(&[])
+        .iter()
+        .map(|&v| JsonValue::Number(v as f64))
+        .collect::<Vec<_>>();
+    let ssm_conv_kernel = gguf.meta_u64("ssm.conv_kernel").unwrap_or(0);
+    let ssm_state_size = gguf.meta_u64("ssm.state_size").unwrap_or(0);
+    let ssm_group_count = gguf.meta_u64("ssm.group_count").unwrap_or(0);
+    let ssm_time_step_rank = gguf.meta_u64("ssm.time_step_rank").unwrap_or(0);
+    let ssm_inner_size = gguf.meta_u64("ssm.inner_size").unwrap_or(0);
 
     let vocab_tokens = match gguf.metadata.get("tokenizer.ggml.tokens") {
         Some(GgufMetaValue::StringArray(v)) => v.iter().map(|s| JsonValue::String(s.clone())).collect(),
@@ -204,6 +284,7 @@ pub fn compile_gguf_to_iyal(
 
     let vocab_json = json_obj([
         ("model", JsonValue::String(gguf.meta_str("tokenizer.ggml.model").unwrap_or("gpt2").into())),
+        ("pre", JsonValue::String(gguf.meta_str("tokenizer.ggml.pre").unwrap_or("default").into())),
         ("bos_token_id", match gguf.metadata.get("tokenizer.ggml.bos_token_id").and_then(GgufMetaValue::as_u64) {
             Some(n) => JsonValue::Number(n as f64),
             None => JsonValue::Null,
@@ -252,11 +333,22 @@ pub fn compile_gguf_to_iyal(
             ("n_embd", JsonValue::Number(n_embd as f64)),
             ("n_heads", JsonValue::Number(n_heads as f64)),
             ("n_kv_heads", JsonValue::Number(n_kv_heads as f64)),
+            ("head_dim", JsonValue::Number(head_dim as f64)),
             ("feed_forward_length", JsonValue::Number(ff_len as f64)),
             ("context_length", JsonValue::Number(ctx_max as f64)),
             ("vocab_size", JsonValue::Number(vocab_len as f64)),
             ("rms_eps", JsonValue::Number(eps)),
             ("rope_theta", JsonValue::Number(rope_theta)),
+            ("rope_dim", JsonValue::Number(rope_dim as f64)),
+            ("rope_sections", JsonValue::Array(rope_sections)),
+            ("full_attention_interval", JsonValue::Number(full_attention_interval as f64)),
+            ("nextn_predict_layers", JsonValue::Number(nextn_predict_layers as f64)),
+            ("recurrent_layers", JsonValue::Array(recurrent_layers)),
+            ("ssm_conv_kernel", JsonValue::Number(ssm_conv_kernel as f64)),
+            ("ssm_state_size", JsonValue::Number(ssm_state_size as f64)),
+            ("ssm_group_count", JsonValue::Number(ssm_group_count as f64)),
+            ("ssm_time_step_rank", JsonValue::Number(ssm_time_step_rank as f64)),
+            ("ssm_inner_size", JsonValue::Number(ssm_inner_size as f64)),
         ])),
         ("execution_plan", json_obj([
             ("threads", JsonValue::Number(opt_ref.recommended_threads as f64)),

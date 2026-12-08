@@ -411,11 +411,14 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         let key = req_json.get("key").and_then(|v| v.as_str()).unwrap_or("");
         let mut eng = state.engine.lock().unwrap();
         if action == "delete" {
-            eng.memory.facts.remove(&key.trim().to_lowercase().replace(' ', "_"));
-            eng.memory.persist();
+            eng.memory.delete_fact(key);
         } else if !key.trim().is_empty() {
             let val = req_json.get("value").and_then(|v| v.as_str()).unwrap_or("");
-            eng.memory.save_fact(key, val);
+            if let Err(err) = eng.memory.save_fact(key, val) {
+                let err_json = json_obj([("error", JsonValue::String(err))]).to_json_string();
+                write_http(&mut stream, 400, "application/json", err_json.as_bytes());
+                return;
+            }
         }
         write_http(&mut stream, 200, "application/json", b"{\"status\":\"ok\"}");
         return;
