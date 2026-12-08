@@ -159,4 +159,125 @@ impl MemoryStore {
         self.turns.insert(session_id.to_string(), kept);
         self.persist();
     }
+
+    fn archive_path(&self) -> PathBuf {
+        let mut p = self.path.clone();
+        p.set_file_name("iyal_turns_archive.jsonl");
+        p
+    }
+
+    /// Evict older turns from heap RAM to an append-only cold JSONL archive, preserving summary.
+    pub fn archive_cold_turns(&mut self, session_id: &str, keep_recent: usize) -> usize {
+        let Some(entries) = self.turns.get(session_id) else { return 0 };
+        if entries.len() <= keep_recent {
+            return 0;
+        }
+        let split_idx = entries.len() - keep_recent;
+        let evicted = entries[..split_idx].to_vec();
+        let kept = entries[split_idx..].to_vec();
+
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let arch = self.archive_path();
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&arch) {
+            use std::io::Write;
+            for t in &evicted {
+                let rec = json_obj([
+                    ("session", JsonValue::String(session_id.to_string())),
+                    ("role", JsonValue::String(t.role.clone())),
+                    ("content", JsonValue::String(t.content.clone())),
+                ]);
+                let _ = writeln!(f, "{}", rec.to_json_string());
+            }
+        }
+
+        // Preserve concise rolling summary before freeing heap entries.
+        let snippet: String = evicted
+            .iter()
+            .rev()
+            .take(4)
+            .rev()
+            .map(|t| format!("{}: {}", t.role.to_uppercase(), t.content))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let words: Vec<&str> = snippet.split_whitespace().take(60).collect();
+        if !words.is_empty() {
+            self.summaries.insert(session_id.to_string(), words.join(" "));
+        }
+        self.turns.insert(session_id.to_string(), kept);
+        self.persist();
+        evicted.len()
+    }
+
+    /// Evict all inactive sessions from heap RAM to cold disk storage.
+    pub fn prune_inactive_sessions(&mut self, active_session: &str) -> usize {
+        let inactive: Vec<String> = self
+            .turns
+            .keys()
+            .filter(|k| k.as_str() != active_session)
+            .cloned()
+            .collect();
+        let mut evicted = 0usize;
+        for sess in inactive {
+            evicted += self.archive_cold_turns(&sess, 0);
+            self.turns.remove(&sess);
+        }
+        evicted
+    }
+
+    /// Selective on-demand un-pruning: fault in archived turns matching query terms up to `max_tokens`.
+    pub fn rehydrate_turns_for_query(&mut self, session_id: &str, query: &str, max_tokens: usize) -> usize {
+        let arch = self.archive_path();
+        let Ok(raw) = std::fs::read_to_string(&arch) else { return 0 };
+        let q_words: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric())
+            .map(|w| w.to_lowercase())
+            .filter(|w| w.len() >= 3)
+            .collect();
+        if q_words.is_empty() {
+            return 0;
+        }
+
+        let mut scored: Vec<(usize, TurnEntry)> = Vec::new();
+        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+            let Ok(v) = parse_json(line) else { continue };
+            if v.get("session").and_then(|s| s.as_str()) != Some(session_id) {
+                continue;
+            }
+            let role = v.get("role").and_then(|s| s.as_str()).unwrap_or("user").to_string();
+            let content = v.get("content").and_then(|s| s.as_str()).unwrap_or("").to_string();
+            if content.is_empty() {
+                continue;
+            }
+            let low = content.to_lowercase();
+            let hits = q_words.iter().filter(|w| low.contains(w.as_str())).count();
+            if hits > 0 {
+                let tokens = estimate_tokens(&content);
+                scored.push((hits, TurnEntry { role, content, tokens }));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let existing = self.turns.entry(session_id.to_string()).or_default();
+        let mut used = 0usize;
+        let mut restored = 0usize;
+        let mut to_prepend = Vec::new();
+        for (_, entry) in scored {
+            if used + entry.tokens > max_tokens {
+                break;
+            }
+            if existing.iter().any(|e| e.content == entry.content && e.role == entry.role) {
+                continue;
+            }
+            used += entry.tokens;
+            restored += 1;
+            to_prepend.push(entry);
+        }
+        if !to_prepend.is_empty() {
+            to_prepend.extend(existing.drain(..));
+            *existing = to_prepend;
+        }
+        restored
+    }
 }
