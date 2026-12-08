@@ -35,7 +35,9 @@ pub struct UmmTurnPlan {
     pub compact_prompt: bool,
     pub pruned_now: usize,
     pub unpruned_now: usize,
+    #[allow(dead_code)]
     pub weights_restored: bool,
+    #[allow(dead_code)]
     pub weights_offloaded: bool,
 }
 

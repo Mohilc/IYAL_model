@@ -191,6 +191,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::agent::{run_benchmark, AgentEngine, BackendKind};
+use crate::evaluator::EvaluatorWeights;
 use crate::hardware::list_model_catalog;
 use crate::http::{http_get_quick, http_post_stream};
 use crate::json::{json_obj, parse_json, JsonValue};
@@ -367,6 +368,8 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             ])),
             ("rag_chunks", JsonValue::Number(eng.rag.chunks.len() as f64)),
             ("umm", eng.umm.status_json(&eng.rag)),
+            ("evaluation_enabled", JsonValue::Bool(eng.evaluator_config.enabled)),
+            ("evaluator_weights", eng.evaluator_config.weights.to_json()),
             ("build_profile", JsonValue::String(crate::build_profile_name().into())),
             ("memory_facts", JsonValue::Object(eng.memory.facts.iter().map(|(k, v)| (k.clone(), JsonValue::String(v.clone()))).collect())),
             ("esp32_room1", eng.esp32.room_status_json("room1")),
@@ -402,10 +405,19 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         if let Some(on) = req_json.get("allow_online").and_then(|v| v.as_bool()) {
             eng.set_online(on);
         }
+        if let Some(ev_on) = req_json.get("evaluation_enabled").and_then(|v| v.as_bool()) {
+            eng.evaluator_config.enabled = ev_on;
+        }
+        if let Some(w_obj) = req_json.get("evaluator_weights") {
+            if w_obj.as_object().is_some() {
+                eng.evaluator_config.weights = EvaluatorWeights::from_json(w_obj);
+            }
+        }
         let ok = json_obj([
             ("status", JsonValue::String("ok".into())),
             ("backend", JsonValue::String(eng.backend_name().into())),
             ("model", JsonValue::String(eng.model_name.clone())),
+            ("evaluation_enabled", JsonValue::Bool(eng.evaluator_config.enabled)),
         ]);
         write_http(&mut stream, 200, "application/json", ok.to_json_string().as_bytes());
         return;
@@ -447,8 +459,12 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             if let Some(on) = req_json.get("allow_online").and_then(|v| v.as_bool()) {
                 eng.set_online(on);
             }
+            if let Some(ev_on) = req_json.get("evaluation_enabled").and_then(|v| v.as_bool()) {
+                eng.evaluator_config.enabled = ev_on;
+            }
             eng.run(&msg)
         };
+        let eval_json = res.evaluation.as_ref().map(|e| e.to_json()).unwrap_or(JsonValue::Null);
         let resp = json_obj([
             ("final_answer", JsonValue::String(res.final_answer)),
             ("route", JsonValue::String(res.route.route.as_str().into())),
@@ -456,6 +472,7 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             ("ttft_ms", JsonValue::Number(res.ttft_ms)),
             ("latency_ms", JsonValue::Number(res.latency_ms)),
             ("tokens_per_sec", JsonValue::Number(res.tokens_per_sec)),
+            ("evaluation", eval_json),
         ]);
         write_http(&mut stream, 200, "application/json; charset=utf-8", resp.to_json_string().as_bytes());
         return;
@@ -477,6 +494,9 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             }
             if let Some(on) = req_json.get("allow_online").and_then(|v| v.as_bool()) {
                 eng.set_online(on);
+            }
+            if let Some(ev_on) = req_json.get("evaluation_enabled").and_then(|v| v.as_bool()) {
+                eng.evaluator_config.enabled = ev_on;
             }
             let pre_route = eng.router.classify_with_mode(&msg, &eng.thinking_mode);
             let route_ev = json_obj([
@@ -509,6 +529,12 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             };
 
             let res = eng.run_with_events(&msg, "web", Some(&mut confirm_cb), Some(&mut token_cb), Some(&mut step_cb));
+            let eval_json = res.evaluation.as_ref().map(|e| e.to_json()).unwrap_or(JsonValue::Null);
+            let eval_ev = json_obj([
+                ("type", JsonValue::String("eval".into())),
+                ("evaluation", eval_json.clone()),
+            ]);
+            let _ = tx.send(Some(format!("data: {}\n\n", eval_ev.to_json_string())));
             let done_ev = json_obj([
                 ("type", JsonValue::String("done".into())),
                 ("final_answer", JsonValue::String(res.final_answer)),
@@ -517,6 +543,7 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                 ("ttft_ms", JsonValue::Number(res.ttft_ms)),
                 ("latency_ms", JsonValue::Number(res.latency_ms)),
                 ("tokens_per_sec", JsonValue::Number(res.tokens_per_sec)),
+                ("evaluation", eval_json),
             ]);
             let _ = tx.send(Some(format!("data: {}\n\n", done_ev.to_json_string())));
             let _ = tx.send(None);
