@@ -1870,6 +1870,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(feature = "rag-okf")]
+    #[test]
+    fn test_umm_preserves_native_backend_and_searches_pruned_rag() {
+        let tmp = std::env::temp_dir().join("iyal_rs_umm_native_rag_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut eng = AgentEngine::new(BackendKind::Native, Path::new("../models/iyal_router_model.json"), Some(&tmp));
+        eng.umm.simulated_avail_mb = Some(250.0);
+        eng.rag.ingest_text(
+            "notes/pin_a.md",
+            "---\ntype: hardware\ntitle: Fan Pin Spec A\ntags: [fan, relay, gpio]\ntrust: canonical\n---\nRoom1 cooling fan relay uses GPIO 26.",
+        );
+        eng.rag.ingest_text(
+            "notes/pin_b.md",
+            "---\ntype: hardware\ntitle: Fan Pin Spec B\ntags: [fan, relay, gpio]\ntrust: canonical\n---\nRoom1 cooling fan relay uses GPIO 14.",
+        );
+
+        let r_math = eng.run("Calculate 12 * 12");
+        assert_eq!(eng.backend, BackendKind::Native);
+        assert_eq!(eng.backend_name(), "rust-native");
+        assert!(r_math.final_answer.contains("144"));
+
+        assert!(eng.rag.pruned_count() > 0);
+        let jev_pruned = eng.rag.search_jev("Which GPIO pin controls room1 cooling fan relay?", 2, None);
+        assert!(jev_pruned.contradiction, "Pruned Jev search failed to detect Noul conflict: {:?}", jev_pruned.noul_reason);
+        assert!(jev_pruned.hits.iter().all(|h| !h.snippet.is_empty()));
+
+        let mut sym = AgentEngine::new(BackendKind::Symbolic, Path::new("../models/iyal_router_model.json"), Some(&tmp));
+        sym.umm.simulated_avail_mb = Some(250.0);
+        sym.rag.ingest_text(
+            "notes/pin_a.md",
+            "---\ntype: hardware\ntitle: Fan Pin Spec A\ntags: [fan, relay, gpio]\ntrust: canonical\n---\nRoom1 cooling fan relay uses GPIO 26.",
+        );
+        sym.rag.ingest_text(
+            "notes/pin_b.md",
+            "---\ntype: hardware\ntitle: Fan Pin Spec B\ntags: [fan, relay, gpio]\ntrust: canonical\n---\nRoom1 cooling fan relay uses GPIO 14.",
+        );
+        let _ = sym.run("What is 5 + 5?");
+        assert!(sym.rag.pruned_count() > 0);
+        let r_noul = sym.run("Which GPIO pin controls room1 cooling fan relay?");
+        assert!(r_noul.final_answer.contains("Noul Conflict"), "Got: {}", r_noul.final_answer);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn test_adaptive_deploy_manifest() {
         let iot = build_deploy_plan("iot", "aarch64");

@@ -147,9 +147,9 @@ impl UnifiedMemoryManager {
                     self.prune_events += 1;
                 }
 
-                // Demote heavy LLM runtime to Symbolic FSM on non-complex turns (or Emergency)
+                // Demote external server runtimes (Ollama/LlamaServer) to Symbolic FSM on non-complex turns (or Emergency); never silently override explicit Native engine calls
                 if (route != RouteKind::Complex || p == MemoryPressure::Emergency)
-                    && matches!(*backend, BackendKind::Native | BackendKind::Ollama | BackendKind::LlamaServer)
+                    && matches!(*backend, BackendKind::Ollama | BackendKind::LlamaServer)
                 {
                     self.demoted_backend = Some((*backend, model_name.clone()));
                     *backend = BackendKind::Symbolic;
@@ -214,7 +214,7 @@ impl UnifiedMemoryManager {
                 self.archived_turns += turns_evicted;
                 self.prune_events += 1;
             }
-            if matches!(*backend, BackendKind::Native | BackendKind::Ollama | BackendKind::LlamaServer) {
+            if matches!(*backend, BackendKind::Ollama | BackendKind::LlamaServer) {
                 self.demoted_backend = Some((*backend, model_name.clone()));
                 *backend = BackendKind::Symbolic;
                 *model_name = "tiny-symbolic-fsm".into();

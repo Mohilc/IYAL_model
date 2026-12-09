@@ -568,10 +568,10 @@ impl LocalRagStore {
         let q_sim = simhash64(&eff_query);
         let type_req = type_filter.map(|t| t.trim().to_lowercase()).filter(|t| !t.is_empty());
 
-        let mut scored: Vec<RagHit> = self
+        let mut candidates: Vec<(f64, &RagChunk)> = self
             .chunks
             .iter()
-            .filter(|chunk| !chunk.content.is_empty())
+            .filter(|chunk| !chunk.content.is_empty() || (chunk.pruned && chunk.page_slice.is_some()))
             .filter(|chunk| match &type_req {
                 Some(tf) => chunk.okf_type == *tf,
                 None => true,
@@ -616,21 +616,42 @@ impl LocalRagStore {
                 let prob = 1.0 / (1.0 + (-z).exp());
 
                 if (lex_hits > 0 || meta_hits > 0 || cos > 0.10) && prob >= 0.45 {
-                    Some(RagHit {
-                        source: chunk.source.clone(),
-                        snippet: chunk.content.clone(),
-                        score: (prob * 10000.0).round() / 10000.0,
-                        okf_type: chunk.okf_type.clone(),
-                        title: chunk.title.clone(),
-                    })
+                    Some(((prob * 10000.0).round() / 10000.0, chunk))
                 } else {
                     None
                 }
             })
             .collect();
 
-        scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-        scored.truncate(top_k.max(2).max(1));
+        candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        candidates.truncate(top_k.max(2).max(1));
+
+        let needs_page_read = candidates
+            .iter()
+            .any(|(_, chunk)| chunk.content.is_empty() && chunk.page_slice.is_some());
+        let mut page_file = if needs_page_read {
+            self.page_file_path().and_then(|p| std::fs::File::open(p).ok())
+        } else {
+            None
+        };
+
+        let mut scored: Vec<RagHit> = candidates
+            .into_iter()
+            .map(|(score, chunk)| {
+                let snippet = if chunk.content.is_empty() {
+                    read_page(page_file.as_mut(), chunk.page_slice).unwrap_or_default()
+                } else {
+                    chunk.content.clone()
+                };
+                RagHit {
+                    source: chunk.source.clone(),
+                    snippet,
+                    score,
+                    okf_type: chunk.okf_type.clone(),
+                    title: chunk.title.clone(),
+                }
+            })
+            .collect();
 
         let confidence = scored.first().map(|h| h.score).unwrap_or(0.0);
         let coverage = if let Some(top) = scored.first() {
