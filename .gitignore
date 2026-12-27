@@ -1,3 +1,6 @@
+.venv-train/
+**/__pycache__/
+*.pyc
 .edge_ai/
 .edge_ai_verify/
 rust/.edge_ai/
