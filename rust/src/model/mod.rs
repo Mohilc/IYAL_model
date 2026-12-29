@@ -140,7 +140,7 @@ pub fn classify_ram_compatibility(est_ram_mb: f64, arch: &str) -> (String, Strin
         );
     }
     let arch_note = if arch == "qwen35" {
-        " GGUF/tokenizer/quant supported; native Gated DeltaNet runtime pending Phase 6b (use Ollama/llama-server for live generation)."
+        " GGUF/tokenizer/quant & native Gated DeltaNet runtime supported."
     } else {
         ""
     };

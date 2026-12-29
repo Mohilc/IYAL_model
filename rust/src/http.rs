@@ -85,8 +85,8 @@ pub fn http_post_json(
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("\r\n");
+    req.push_str(body);
     stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
-    stream.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
 
     let mut raw_bytes = Vec::new();
     stream
@@ -679,6 +679,14 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         };
         let report = run_benchmark(Path::new("benchmarks/prompts_50.json"), backend, model_opt.as_deref());
         write_http(&mut stream, 200, "application/json", report.to_json_string().as_bytes());
+        return;
+    }
+
+    if method == "GET" && path == "/api/hub" {
+        match crate::model_hub::evaluate_hub_catalog("auto", Path::new(".")) {
+            Ok(rep) => write_http(&mut stream, 200, "application/json", rep.to_json_string().as_bytes()),
+            Err(e) => write_http(&mut stream, 500, "application/json", json_obj([("error", JsonValue::String(e))]).to_json_string().as_bytes()),
+        }
         return;
     }
 

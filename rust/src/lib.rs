@@ -2,6 +2,7 @@
 
 #[cfg(feature = "backend-native")]
 pub mod compiler;
+pub mod compiler_iyalm;
 mod agent;
 mod esp32;
 mod evaluator;
@@ -14,6 +15,12 @@ mod math;
 mod memory;
 #[cfg(feature = "backend-native")]
 pub mod model;
+pub mod model_hub;
+pub mod pico;
+pub mod pico_agent;
+pub mod pico_arch;
+pub mod pico_i4;
+pub mod pico_quant;
 mod prompts;
 #[cfg(feature = "backend-native")]
 pub mod quantization;
@@ -145,6 +152,7 @@ fn print_usage() {
            model benchmark <model>            Run cold load + native/kernel scaling benchmark\n  \
            model info <model>                 Show full model metadata JSON\n  \
            model remove <model>               Remove registry entry (keeps original file)\n  \
+           pico inspect|run|bench             Run Phase 3 zero-dep FP32 IYAL Pico byte Transformer\n  \
            security [model]                   Run system + model security checks\n  \
            run \"<prompt>\" [--trace] [--no-eval|--eval]  Execute single query\n  \
            chat [--no-eval|--eval]                        Interactive CLI chat\n  \
@@ -161,6 +169,16 @@ pub fn cli_main() {
     if args.iter().any(|a| a == "--help" || a == "-h" || a == "help") {
         print_usage();
         return;
+    }
+
+    if args.get(1).map(String::as_str) == Some("pico") {
+        let code = pico::handle_pico_cli(&args[2..]);
+        std::process::exit(code);
+    }
+
+    if args.get(1).map(String::as_str) == Some("hub") {
+        let code = model_hub::handle_hub_cli(&args[2..]);
+        std::process::exit(code);
     }
 
     let mut data_dir = PathBuf::from(".edge_ai");
@@ -787,16 +805,24 @@ fn execute_adaptive_bundle(plan: &json::JsonValue, bundle_dir: &Path) -> Result<
             ("sha256", json::JsonValue::String(safety::sha256_hex(&bytes))),
         ]));
     }
-    let router_bin = Path::new("models/iyal_router_model.bin");
-    if router_bin.is_file() {
-        let dst = bundle_dir.join("iyal_router_model.bin");
-        std::fs::copy(router_bin, &dst).map_err(|e| e.to_string())?;
-        let bytes = std::fs::read(&dst).map_err(|e| e.to_string())?;
-        artifacts.push(json::json_obj([
-            ("file", json::JsonValue::String("iyal_router_model.bin".into())),
-            ("bytes", json::JsonValue::Number(bytes.len() as f64)),
-            ("sha256", json::JsonValue::String(safety::sha256_hex(&bytes))),
-        ]));
+    let extra_files = [
+        ("iyal_router_model.bin", Path::new("models/iyal_router_model.bin")),
+        ("iyal_pico_esp32_i8.iyalm", Path::new("models/pico/iyal_pico_esp32_i8.iyalm")),
+        ("iyal_pico_s3_qat_i4.iyalm", Path::new("models/pico/iyal_pico_s3_qat_i4.iyalm")),
+        ("iyal_pico_i8.iyl8", Path::new("finetune/checkpoints/pico/iyal_pico_i8.iyl8")),
+        ("iyal_pico_qat_i4.iyl4", Path::new("finetune/checkpoints/pico/iyal_pico_qat_i4.iyl4")),
+    ];
+    for (fname, src) in extra_files {
+        if src.is_file() {
+            let dst = bundle_dir.join(fname);
+            std::fs::copy(src, &dst).map_err(|e| e.to_string())?;
+            let bytes = std::fs::read(&dst).map_err(|e| e.to_string())?;
+            artifacts.push(json::json_obj([
+                ("file", json::JsonValue::String(fname.into())),
+                ("bytes", json::JsonValue::Number(bytes.len() as f64)),
+                ("sha256", json::JsonValue::String(safety::sha256_hex(&bytes))),
+            ]));
+        }
     }
     let manifest_json = json::json_obj([
         ("plan", plan.clone()),
@@ -898,10 +924,25 @@ mod tests {
         std::thread::spawn(move || {
             if let Ok((mut s, _)) = esp_listener.accept() {
                 let mut buf = [0u8; 2048];
-                let _ = io::Read::read(&mut s, &mut buf);
+                let mut total = 0usize;
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                while total < buf.len() {
+                    match io::Read::read(&mut s, &mut buf[total..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            total += n;
+                            let so_far = String::from_utf8_lossy(&buf[..total]);
+                            if so_far.contains("\r\n\r\n") && so_far.contains('}') {
+                                break;
+                            }
+                        }
+                    }
+                }
                 let resp = "{\"result\":28.9,\"unit\":\"C\"}";
                 let msg = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}", resp.len());
                 let _ = io::Write::write_all(&mut s, msg.as_bytes());
+                let _ = io::Write::flush(&mut s);
+                let _ = s.shutdown(std::net::Shutdown::Write);
             }
         });
 

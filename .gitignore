@@ -5,9 +5,12 @@
 .edge_ai_verify/
 rust/.edge_ai/
 rust/target/
+rust/iyal_core/target/
 models/*.gguf
 models/*.iyal
 finetune/data/
 finetune/checkpoints/
 finetune/__pycache__/
 benchmarks/*_report*.json
+benchmarks/phase12_hub_*.json
+dist/
