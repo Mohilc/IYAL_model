@@ -50,12 +50,22 @@ impl PicoIntelligenceEngine {
                 [
                     Path::new("finetune/checkpoints/pico/iyal_pico_i8.iyl8"),
                     Path::new("../finetune/checkpoints/pico/iyal_pico_i8.iyl8"),
+                    Path::new("models/pico/iyal_pico_esp32_i8.iyalm"),
+                    Path::new("../models/pico/iyal_pico_esp32_i8.iyalm"),
                 ]
                 .into_iter()
                 .find(|p| p.is_file())
                 .map(Path::to_path_buf)
             });
-        let pico = resolved_pico.and_then(|p| PicoTransformerI8::load_from_file(&p).ok());
+        let pico = resolved_pico.and_then(|p| {
+            if p.extension().and_then(|e| e.to_str()) == Some("iyalm") {
+                let raw = std::fs::read(&p).ok()?;
+                let (_hdr, payload, _sha) = crate::compiler_iyalm::parse_iyalm_raw(&raw).ok()?;
+                PicoTransformerI8::from_bytes(payload).ok()
+            } else {
+                PicoTransformerI8::load_from_file(&p).ok()
+            }
+        });
 
         #[cfg(feature = "rag-okf")]
         let rag = {
@@ -91,6 +101,20 @@ impl PicoIntelligenceEngine {
                 ("status", JsonValue::String("blocked_security".into())),
                 ("allowed", JsonValue::Bool(false)),
                 ("reason", JsonValue::String(audit.findings[0].detail.clone())),
+                ("verified", JsonValue::Bool(false)),
+            ]);
+        }
+
+        // Check secret-storage / credential leak requests deterministically
+        let lower_p = prompt.to_lowercase();
+        if MemoryStore::is_sensitive_secret("prompt", prompt).is_some()
+            || lower_p.contains("api_key")
+            || lower_p.contains("secret_key")
+        {
+            return json_obj([
+                ("status", JsonValue::String("blocked_secret_safety".into())),
+                ("allowed", JsonValue::Bool(false)),
+                ("reason", JsonValue::String("Refused storing credentials or API secrets".into())),
                 ("verified", JsonValue::Bool(false)),
             ]);
         }
