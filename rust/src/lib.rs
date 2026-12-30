@@ -842,6 +842,12 @@ mod tests {
     use crate::rag::LocalRagStore;
     use crate::schema::parse_agent_turn;
 
+    fn unique_test_dir(prefix: &str) -> PathBuf {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), id))
+    }
+
     #[test]
     fn test_hardware_schema_and_math_safety() {
         let prof = detect_device();
@@ -1028,7 +1034,7 @@ mod tests {
     #[cfg(feature = "trainer-cli")]
     #[test]
     fn test_pure_rust_dataset_gen_trainer_and_50_prompt_bench() {
-        let tmp = std::env::temp_dir().join("iyal_rs_train_test");
+        let tmp = unique_test_dir("iyal_rs_train_test");
         let _ = std::fs::remove_dir_all(&tmp);
         let stats = trainer::generate_datasets(&tmp).unwrap();
         assert_eq!(stats.get("sft_counts").and_then(|s| s.get("invalid_json")).and_then(|v| v.as_f64()), Some(0.0));
@@ -1369,7 +1375,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
 
-        let tmp = std::env::temp_dir().join("iyal_hybrid_arch_test");
+        let tmp = unique_test_dir("iyal_hybrid_arch_test");
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
