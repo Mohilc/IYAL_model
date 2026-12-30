@@ -1,0 +1,156 @@
+name: IYAL Cross-Platform CI & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  verify-core-and-python:
+    name: Pure no_std iyal_core & Python Tokenizer/Dataset Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Verify zero-dependency #![no_std] crate (iyal_core)
+        run: |
+          cargo check --manifest-path rust/iyal_core/Cargo.toml
+          cargo test --manifest-path rust/iyal_core/Cargo.toml
+          cargo build --release --manifest-path rust/iyal_core/Cargo.toml
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install CPU torch + numpy & run Phase 2 Python tests
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch numpy
+          python -m unittest tests/test_pico_phase2.py -v
+
+  build-matrix:
+    name: Build & Test (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin_name: iyal-rs.exe
+            out_name: iyal-rs-windows-x86_64.exe
+            cross: false
+            run_tests: true
+          - label: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin_name: iyal-rs
+            out_name: iyal-rs-linux-x86_64
+            cross: false
+            run_tests: true
+          - label: linux-arm64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            bin_name: iyal-rs
+            out_name: iyal-rs-linux-arm64
+            cross: true
+            run_tests: false
+          - label: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bin_name: iyal-rs
+            out_name: iyal-rs-macos-arm64
+            cross: false
+            run_tests: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install ARM64 cross-linker on Linux
+        if: matrix.cross == true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Run IoT & Workstation Rust test suites
+        if: matrix.run_tests == true
+        run: |
+          cargo test --manifest-path rust/Cargo.toml --no-default-features --features profile-iot
+          cargo test --manifest-path rust/Cargo.toml --no-default-features --features profile-workstation -- --test-threads=1
+
+      - name: Build release binary (${{ matrix.target }})
+        shell: bash
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: |
+          cargo build --manifest-path rust/Cargo.toml --release --no-default-features --features profile-laptop --target "${{ matrix.target }}" --bin iyal-rs
+          mkdir -p out_assets
+          cp "rust/target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "out_assets/${{ matrix.out_name }}"
+
+      - name: Verify compiled .iyalm & router artifacts with native binary
+        if: matrix.cross == false
+        shell: bash
+        run: |
+          "./out_assets/${{ matrix.out_name }}" hub verify models/pico/iyal_pico_esp32_i8.iyalm
+          "./out_assets/${{ matrix.out_name }}" hub verify models/pico/iyal_pico_s3_qat_i4.iyalm
+          "./out_assets/${{ matrix.out_name }}" hub catalog --device esp32 > /dev/null
+          "./out_assets/${{ matrix.out_name }}" pico run "what is iyal" --model models/pico/iyal_pico_esp32_i8.iyalm
+
+      - name: Upload built platform binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: iyal-bin-${{ matrix.label }}
+          path: out_assets/${{ matrix.out_name }}
+
+  publish-release:
+    name: Publish Multi-OS GitHub Release
+    needs: [verify-core-and-python, build-matrix]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: release_staging
+          pattern: iyal-bin-*
+          merge-multiple: true
+
+      - name: Bundle verified Pico .iyalm & router models + SHA256SUMS
+        run: |
+          cp models/pico/iyal_pico_esp32_i8.iyalm release_staging/
+          cp models/pico/iyal_pico_s3_qat_i4.iyalm release_staging/
+          cp models/iyal_router_model.bin release_staging/
+          zip -j release_staging/iyal-nostd-core-and-esp32-examples.zip esp32/esp32_pico_firmware_example.rs esp32/README.md rust/iyal_core/Cargo.toml rust/iyal_core/src/*.rs
+          (cd release_staging && sha256sum * > SHA256SUMS.txt)
+          cat release_staging/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release for tag
+        uses: softprops/action-gh-release@v2
+        with:
+          name: IYAL ${{ github.ref_name }} — Cross-Platform & Edge Release
+          generate_release_notes: true
+          files: release_staging/*
