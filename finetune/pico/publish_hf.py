@@ -4,7 +4,7 @@ Usage:
   Stage local HF bundle + SHA256SUMS + YAML Model Card only:
     python -m finetune.pico.publish_hf --stage-only
 
-  Upload staged bundle to Hugging Face (requires `huggingface_hub` + `HF_TOKEN` or `hf auth login`):
+  Upload staged bundle to Hugging Face (requires `huggingface_hub` + `HF_TOKEN` or `.\\.venv-train\\Scripts\\hf.exe auth login`):
     python -m finetune.pico.publish_hf --repo-id <your-hf-username>/iyal-pico
 """
 
@@ -133,9 +133,9 @@ def upload_to_hf(stage_dir: Path, repo_id: str, private: bool) -> None:
         print(
             "ERROR: `huggingface_hub` is not installed in this Python environment.\n"
             "Install it with:\n"
-            "  .\\.venv-train\\Scripts\\python.exe -m pip install huggingface_hub\n"
+            "  uv pip install --python .\\.venv-train\\Scripts\\python.exe huggingface_hub\n"
             "Then sign in and upload:\n"
-            "  .\\.venv-train\\Scripts\\python.exe -m huggingface_hub.commands.huggingface_cli login\n"
+            "  .\\.venv-train\\Scripts\\hf.exe auth login\n"
             f"  .\\.venv-train\\Scripts\\python.exe -m finetune.pico.publish_hf --repo-id {repo_id}",
             file=sys.stderr,
         )
@@ -150,7 +150,7 @@ def upload_to_hf(stage_dir: Path, repo_id: str, private: bool) -> None:
     except Exception as exc:
         print(
             f"ERROR: Not authenticated with Hugging Face Hub ({exc}).\n"
-            "Set $env:HF_TOKEN or run `huggingface-cli login`, then re-run:\n"
+            "Set $env:HF_TOKEN or run `.\\.venv-train\\Scripts\\hf.exe auth login`, then re-run:\n"
             f"  .\\.venv-train\\Scripts\\python.exe -m finetune.pico.publish_hf --repo-id {repo_id}",
             file=sys.stderr,
         )
