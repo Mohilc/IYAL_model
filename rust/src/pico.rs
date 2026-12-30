@@ -1091,6 +1091,30 @@ fn run_pico_bench_backend<B: PicoBackend>(
     0
 }
 
+enum LoadedQuantPico {
+    I8(crate::pico_quant::PicoTransformerI8),
+    I4(crate::pico_i4::PicoTransformerI4),
+}
+
+fn load_quant_pico_if_applicable(path: &Path) -> Result<Option<LoadedQuantPico>, String> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("iyl4") => crate::pico_i4::PicoTransformerI4::load_from_file(path).map(|m| Some(LoadedQuantPico::I4(m))),
+        Some("iyl8") => crate::pico_quant::PicoTransformerI8::load_from_file(path).map(|m| Some(LoadedQuantPico::I8(m))),
+        Some("iyalm") => {
+            let raw = std::fs::read(path).map_err(|e| format!("Failed reading '{}': {e}", path.display()))?;
+            let (_hdr, payload, _sha) = crate::compiler_iyalm::parse_iyalm_raw(&raw)?;
+            if payload.starts_with(b"IYL4") {
+                crate::pico_i4::PicoTransformerI4::from_bytes(payload).map(|m| Some(LoadedQuantPico::I4(m)))
+            } else if payload.starts_with(b"IYL8") {
+                crate::pico_quant::PicoTransformerI8::from_bytes(payload).map(|m| Some(LoadedQuantPico::I8(m)))
+            } else {
+                Err("Unknown payload inside .iyalm".into())
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
 pub fn handle_pico_cli(args: &[String]) -> i32 {
     let sub = args.first().map(String::as_str).unwrap_or("help");
     let mut model_path: Option<std::path::PathBuf> = None;
@@ -1306,69 +1330,60 @@ pub fn handle_pico_cli(args: &[String]) -> i32 {
                 top_k,
                 seed,
             };
-            if path.extension().and_then(|e| e.to_str()) == Some("iyl4") {
-                match crate::pico_i4::PicoTransformerI4::load_from_file(&path) {
-                    Ok(model) => {
-                        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-                        match model.generate_kv8(&tok, prompt, &samp) {
-                            Ok(res) => {
-                                println!(
-                                    "[pico-i4+kv8 | params={} | weights={} B | kv={} B | kernel={} | load={:.2} ms | ttft={:.2} ms | total={:.2} ms | gen={} tok | {:.1} tok/s]\n{}",
-                                    model.unique_parameter_count(),
-                                    model.weights_bytes(),
-                                    crate::pico_i4::PicoKvCacheI8::new(&model.cfg).byte_size(),
-                                    kernel_label(model.kernel_mode),
-                                    load_ms,
-                                    res.ttft_ms,
-                                    res.total_ms,
-                                    res.generated_ids.len(),
-                                    res.tokens_per_sec,
-                                    res.text
-                                );
-                                return 0;
-                            }
-                            Err(e) => {
-                                eprintln!("Pico i4 generate failed: {e}");
-                                return 1;
-                            }
+            match load_quant_pico_if_applicable(&path) {
+                Ok(Some(LoadedQuantPico::I4(model))) => {
+                    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+                    match model.generate_kv8(&tok, prompt, &samp) {
+                        Ok(res) => {
+                            println!(
+                                "[pico-i4+kv8 | params={} | weights={} B | kv={} B | kernel={} | load={:.2} ms | ttft={:.2} ms | total={:.2} ms | gen={} tok | {:.1} tok/s]\n{}",
+                                model.unique_parameter_count(),
+                                model.weights_bytes(),
+                                crate::pico_i4::PicoKvCacheI8::new(&model.cfg).byte_size(),
+                                kernel_label(model.kernel_mode),
+                                load_ms,
+                                res.ttft_ms,
+                                res.total_ms,
+                                res.generated_ids.len(),
+                                res.tokens_per_sec,
+                                res.text
+                            );
+                            return 0;
                         }
-                    }
-                    Err(e) => {
-                        eprintln!("Pico i4 load failed: {e}");
-                        return 1;
+                        Err(e) => {
+                            eprintln!("Pico i4 generate failed: {e}");
+                            return 1;
+                        }
                     }
                 }
-            }
-            if path.extension().and_then(|e| e.to_str()) == Some("iyl8") {
-                match crate::pico_quant::PicoTransformerI8::load_from_file(&path) {
-                    Ok(model) => {
-                        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-                        match generate_with_backend(&model, &tok, prompt, &samp) {
-                            Ok(res) => {
-                                println!(
-                                    "[pico-i8 | params={} | weights={} B | kernel={} | load={:.2} ms | ttft={:.2} ms | total={:.2} ms | gen={} tok | {:.1} tok/s]\n{}",
-                                    model.unique_parameter_count(),
-                                    model.weights_bytes(),
-                                    kernel_label(model.kernel_mode),
-                                    load_ms,
-                                    res.ttft_ms,
-                                    res.total_ms,
-                                    res.generated_ids.len(),
-                                    res.tokens_per_sec,
-                                    res.text
-                                );
-                                return 0;
-                            }
-                            Err(e) => {
-                                eprintln!("Pico i8 generate failed: {e}");
-                                return 1;
-                            }
+                Ok(Some(LoadedQuantPico::I8(model))) => {
+                    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+                    match generate_with_backend(&model, &tok, prompt, &samp) {
+                        Ok(res) => {
+                            println!(
+                                "[pico-i8 | params={} | weights={} B | kernel={} | load={:.2} ms | ttft={:.2} ms | total={:.2} ms | gen={} tok | {:.1} tok/s]\n{}",
+                                model.unique_parameter_count(),
+                                model.weights_bytes(),
+                                kernel_label(model.kernel_mode),
+                                load_ms,
+                                res.ttft_ms,
+                                res.total_ms,
+                                res.generated_ids.len(),
+                                res.tokens_per_sec,
+                                res.text
+                            );
+                            return 0;
+                        }
+                        Err(e) => {
+                            eprintln!("Pico i8 generate failed: {e}");
+                            return 1;
                         }
                     }
-                    Err(e) => {
-                        eprintln!("Pico i8 load failed: {e}");
-                        return 1;
-                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("Pico quantized load failed: {e}");
+                    return 1;
                 }
             }
             let model = match PicoTransformerFP32::load_from_path(&path) {
@@ -1409,28 +1424,19 @@ pub fn handle_pico_cli(args: &[String]) -> i32 {
                 }
             };
             let t_load = Instant::now();
-            if path.extension().and_then(|e| e.to_str()) == Some("iyl4") {
-                match crate::pico_i4::PicoTransformerI4::load_from_file(&path) {
-                    Ok(model) => {
-                        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-                        return run_pico_bench_backend(&model, "iyal-rs-pico-i4", load_ms, iters, max_tokens, seed);
-                    }
-                    Err(e) => {
-                        eprintln!("Pico i4 load failed: {e}");
-                        return 1;
-                    }
+            match load_quant_pico_if_applicable(&path) {
+                Ok(Some(LoadedQuantPico::I4(model))) => {
+                    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+                    return run_pico_bench_backend(&model, "iyal-rs-pico-i4", load_ms, iters, max_tokens, seed);
                 }
-            }
-            if path.extension().and_then(|e| e.to_str()) == Some("iyl8") {
-                match crate::pico_quant::PicoTransformerI8::load_from_file(&path) {
-                    Ok(model) => {
-                        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-                        return run_pico_bench_backend(&model, "iyal-rs-pico-i8", load_ms, iters, max_tokens, seed);
-                    }
-                    Err(e) => {
-                        eprintln!("Pico i8 load failed: {e}");
-                        return 1;
-                    }
+                Ok(Some(LoadedQuantPico::I8(model))) => {
+                    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+                    return run_pico_bench_backend(&model, "iyal-rs-pico-i8", load_ms, iters, max_tokens, seed);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    eprintln!("Pico quantized load failed: {e}");
+                    return 1;
                 }
             }
             let model = match PicoTransformerFP32::load_from_path(&path) {
