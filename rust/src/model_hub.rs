@@ -8,7 +8,11 @@
 //! - Never recommends based solely on parameter count or total installed RAM.
 //! - Enforces SHA-256 / FNV-64 integrity & license verification before deployment/execution.
 
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 
 use crate::compiler_iyalm::{compile_pico_to_iyalm, inspect_iyalm, verify_iyalm_file, EmbeddedTarget, IyalmQuant};
 use crate::hardware::detect_device;
@@ -176,6 +180,259 @@ struct CatalogEntrySpec {
     experimental: bool,
     license: &'static str,
     local_rel_path: Option<&'static str>,
+    download_file: Option<&'static str>,
+    download_url: Option<&'static str>,
+    mirror_url: Option<&'static str>,
+    expected_sha256: Option<&'static str>,
+}
+
+fn hub_catalog_specs() -> &'static [CatalogEntrySpec] {
+    &[
+        CatalogEntrySpec {
+            id: "iyal-pico-int4-qat-kv8",
+            family_tier: "IYAL Pico (50K-200K)",
+            params_label: "86,912",
+            format: "iyalm/iyl4",
+            required_kernel: "nostd_i4_kv8",
+            flash_or_disk_mb: 0.051,
+            peak_ram_mb: 0.075,
+            peak_sram_kb: 22,
+            needs_mcu_compatible: true,
+            experimental: false,
+            license: "Apache-2.0",
+            local_rel_path: Some("models/pico/iyal_pico_s3_qat_i4.iyalm"),
+            download_file: Some("iyal_pico_s3_qat_i4.iyalm"),
+            download_url: Some("https://huggingface.co/mohilc/iyal-pico/resolve/main/iyal_pico_s3_qat_i4.iyalm"),
+            mirror_url: Some("https://github.com/Mohilc/IYAL_model/releases/download/v0.1.0/iyal_pico_s3_qat_i4.iyalm"),
+            expected_sha256: Some("67e02823ca2b64c78ac168f57b624243c34d605947408b6a911b96b694f6d609"),
+        },
+        CatalogEntrySpec {
+            id: "iyal-pico-int8-esp32",
+            family_tier: "IYAL Pico (50K-200K)",
+            params_label: "86,912",
+            format: "iyalm/iyl8",
+            required_kernel: "nostd_flash_xip_i8",
+            flash_or_disk_mb: 0.092,
+            peak_ram_mb: 0.16,
+            peak_sram_kb: 69,
+            needs_mcu_compatible: true,
+            experimental: false,
+            license: "Apache-2.0",
+            local_rel_path: Some("models/pico/iyal_pico_esp32_i8.iyalm"),
+            download_file: Some("iyal_pico_esp32_i8.iyalm"),
+            download_url: Some("https://huggingface.co/mohilc/iyal-pico/resolve/main/iyal_pico_esp32_i8.iyalm"),
+            mirror_url: Some("https://github.com/Mohilc/IYAL_model/releases/download/v0.1.0/iyal_pico_esp32_i8.iyalm"),
+            expected_sha256: Some("69d0c737a85fbed15d65a5a1452c5a19c1404e92be4ac2d4ad1956fa1e61c072"),
+        },
+        CatalogEntrySpec {
+            id: "iyal-pico-int8-raw",
+            family_tier: "IYAL Pico (50K-200K)",
+            params_label: "86,912",
+            format: "iyl8",
+            required_kernel: "i8_w8a8",
+            flash_or_disk_mb: 0.090,
+            peak_ram_mb: 0.16,
+            peak_sram_kb: 69,
+            needs_mcu_compatible: false,
+            experimental: false,
+            license: "Apache-2.0",
+            local_rel_path: Some("finetune/checkpoints/pico/iyal_pico_i8.iyl8"),
+            download_file: Some("iyal_pico_i8.iyl8"),
+            download_url: Some("https://huggingface.co/mohilc/iyal-pico/resolve/main/iyal_pico_i8.iyl8"),
+            mirror_url: Some("https://github.com/Mohilc/IYAL_model/releases/download/v0.1.0/iyal_pico_i8.iyl8"),
+            expected_sha256: Some("5fcdd8c87b28abf2d684940d94bcd40525e0c06236858410bc7523bf2c544fd6"),
+        },
+        CatalogEntrySpec {
+            id: "iyal-pico-int4-qat-raw",
+            family_tier: "IYAL Pico (50K-200K)",
+            params_label: "86,912",
+            format: "iyl4",
+            required_kernel: "i4_w4a8_kv8",
+            flash_or_disk_mb: 0.049,
+            peak_ram_mb: 0.075,
+            peak_sram_kb: 22,
+            needs_mcu_compatible: false,
+            experimental: false,
+            license: "Apache-2.0",
+            local_rel_path: Some("finetune/checkpoints/pico/iyal_pico_qat_i4.iyl4"),
+            download_file: Some("iyal_pico_qat_i4.iyl4"),
+            download_url: Some("https://huggingface.co/mohilc/iyal-pico/resolve/main/iyal_pico_qat_i4.iyl4"),
+            mirror_url: Some("https://github.com/Mohilc/IYAL_model/releases/download/v0.1.0/iyal_pico_qat_i4.iyl4"),
+            expected_sha256: Some("bd19cbe8f2f27bc12211bf649d3523f0b980b29be6e81e9b3c9de06ebcb62154"),
+        },
+        CatalogEntrySpec {
+            id: "iyal-pico-gated-ssm",
+            family_tier: "IYAL Pico (50K-200K)",
+            params_label: "86,912 (O(1) 512B state)",
+            format: "iyla_research",
+            required_kernel: "scalar_f32",
+            flash_or_disk_mb: 0.33,
+            peak_ram_mb: 0.34,
+            peak_sram_kb: 4,
+            needs_mcu_compatible: true,
+            experimental: true,
+            license: "Apache-2.0",
+            local_rel_path: Some("finetune/checkpoints/pico/arch_research/gated_ssm.json"),
+            download_file: None,
+            download_url: None,
+            mirror_url: None,
+            expected_sha256: None,
+        },
+        CatalogEntrySpec {
+            id: "iyal-pico-ternary-b158",
+            family_tier: "IYAL Pico (50K-200K)",
+            params_label: "86,592 (1.58-bit QAT)",
+            format: "iyla_ternary",
+            required_kernel: "scalar_f32",
+            flash_or_disk_mb: 0.021,
+            peak_ram_mb: 0.09,
+            peak_sram_kb: 69,
+            needs_mcu_compatible: true,
+            experimental: true,
+            license: "Apache-2.0",
+            local_rel_path: Some("finetune/checkpoints/pico/arch_research/ternary_qat.json"),
+            download_file: None,
+            download_url: None,
+            mirror_url: None,
+            expected_sha256: None,
+        },
+        CatalogEntrySpec {
+            id: "iyal-micro-420k",
+            family_tier: "IYAL Micro (260K-1M)",
+            params_label: "420K (Target)",
+            format: "iyalm",
+            required_kernel: "nostd_i4_kv8",
+            flash_or_disk_mb: 0.24,
+            peak_ram_mb: 0.38,
+            peak_sram_kb: 140,
+            needs_mcu_compatible: true,
+            experimental: false,
+            license: "Apache-2.0",
+            local_rel_path: None,
+            download_file: None,
+            download_url: None,
+            mirror_url: None,
+            expected_sha256: None,
+        },
+        CatalogEntrySpec {
+            id: "iyal-tiny-2m",
+            family_tier: "IYAL Tiny (1M-3M)",
+            params_label: "2.0M (Target)",
+            format: "iyalm",
+            required_kernel: "nostd_i4_kv8",
+            flash_or_disk_mb: 1.15,
+            peak_ram_mb: 1.6,
+            peak_sram_kb: 420,
+            needs_mcu_compatible: true,
+            experimental: false,
+            license: "Apache-2.0",
+            local_rel_path: None,
+            download_file: None,
+            download_url: None,
+            mirror_url: None,
+            expected_sha256: None,
+        },
+        CatalogEntrySpec {
+            id: "iyal-mini-24m",
+            family_tier: "IYAL Mini (15M-30M)",
+            params_label: "24M (Target)",
+            format: "iyal/gguf",
+            required_kernel: "i8_w8a8",
+            flash_or_disk_mb: 16.0,
+            peak_ram_mb: 48.0,
+            peak_sram_kb: 49_152,
+            needs_mcu_compatible: false,
+            experimental: false,
+            license: "Apache-2.0",
+            local_rel_path: None,
+            download_file: None,
+            download_url: None,
+            mirror_url: None,
+            expected_sha256: None,
+        },
+        CatalogEntrySpec {
+            id: "iyal-nano-270m",
+            family_tier: "IYAL Nano (270M)",
+            params_label: "270M (Target)",
+            format: "iyal/gguf",
+            required_kernel: "gguf_q4_k",
+            flash_or_disk_mb: 190.0,
+            peak_ram_mb: 340.0,
+            peak_sram_kb: 348_160,
+            needs_mcu_compatible: false,
+            experimental: false,
+            license: "Apache-2.0",
+            local_rel_path: None,
+            download_file: None,
+            download_url: None,
+            mirror_url: None,
+            expected_sha256: None,
+        },
+        CatalogEntrySpec {
+            id: "iyal-lite-tuned",
+            family_tier: "IYAL Lite (600M-0.8B)",
+            params_label: "~752M (Qwen3.5 Q4_K_M)",
+            format: "iyal",
+            required_kernel: "gguf_q4_k",
+            flash_or_disk_mb: 506.6,
+            peak_ram_mb: 650.0,
+            peak_sram_kb: 665_600,
+            needs_mcu_compatible: false,
+            experimental: false,
+            license: "Apache-2.0",
+            local_rel_path: Some("models/iyal-tuned.iyal"),
+            download_file: None,
+            download_url: None,
+            mirror_url: None,
+            expected_sha256: None,
+        },
+        CatalogEntrySpec {
+            id: "iyal-core-800m",
+            family_tier: "IYAL Core (800M)",
+            params_label: "800M (Target)",
+            format: "iyal/gguf",
+            required_kernel: "gguf_q4_k",
+            flash_or_disk_mb: 550.0,
+            peak_ram_mb: 820.0,
+            peak_sram_kb: 839_680,
+            needs_mcu_compatible: false,
+            experimental: false,
+            license: "Apache-2.0",
+            local_rel_path: None,
+            download_file: None,
+            download_url: None,
+            mirror_url: None,
+            expected_sha256: None,
+        },
+        CatalogEntrySpec {
+            id: "iyal-plus-2b",
+            family_tier: "IYAL Plus (Up to 2B)",
+            params_label: "2.0B (Target)",
+            format: "iyal/gguf",
+            required_kernel: "gguf_q4_k",
+            flash_or_disk_mb: 1400.0,
+            peak_ram_mb: 2600.0,
+            peak_sram_kb: 2_662_400,
+            needs_mcu_compatible: false,
+            experimental: false,
+            license: "Apache-2.0",
+            local_rel_path: None,
+            download_file: None,
+            download_url: None,
+            mirror_url: None,
+            expected_sha256: None,
+        },
+    ]
+}
+
+fn classify_for_hw(hw: &HardwareSpec, s: &CatalogEntrySpec) -> (CompatClass, String) {
+    let host_kernel = if !hw.is_mcu && matches!(s.format, "iyalm/iyl4" | "iyalm/iyl8" | "iyl8" | "iyl4") {
+        "scalar_f32"
+    } else {
+        s.required_kernel
+    };
+    let eff = CatalogEntrySpec { required_kernel: host_kernel, ..*s };
+    classify_entry(hw, &eff)
 }
 
 fn classify_entry(hw: &HardwareSpec, e: &CatalogEntrySpec) -> (CompatClass, String) {
@@ -216,8 +473,8 @@ fn classify_entry(hw: &HardwareSpec, e: &CatalogEntrySpec) -> (CompatClass, Stri
     if e.peak_ram_mb > hw.usable_ram_mb {
         return (CompatClass::ResourceConstrained, format!("Tight fit: needs {:.0} MB vs {:.0} MB free RAM (close background apps to avoid swap).", e.peak_ram_mb, hw.usable_ram_mb));
     }
-    if e.peak_ram_mb <= hw.usable_ram_mb * 0.45 && e.local_rel_path.is_some() {
-        return (CompatClass::Recommended, format!("Verified local artifact + fast SIMD execution ({:.1} MB RAM vs {:.0} MB free).", e.peak_ram_mb, hw.usable_ram_mb));
+    if e.peak_ram_mb <= hw.usable_ram_mb * 0.45 && (e.local_rel_path.is_some() || e.download_url.is_some()) {
+        return (CompatClass::Recommended, format!("Verified downloadable artifact + fast SIMD execution ({:.1} MB RAM vs {:.0} MB free).", e.peak_ram_mb, hw.usable_ram_mb));
     }
     if e.local_rel_path.is_none() && e.params_label.contains("Target") {
         return (CompatClass::Compatible, format!("Hardware budget fits ({:.1} MB RAM vs {:.0} MB free); target architecture spec ready.", e.peak_ram_mb, hw.usable_ram_mb));
@@ -227,177 +484,11 @@ fn classify_entry(hw: &HardwareSpec, e: &CatalogEntrySpec) -> (CompatClass, Stri
 
 pub fn evaluate_hub_catalog(device_selector: &str, root: &Path) -> Result<JsonValue, String> {
     let hw = resolve_hardware_spec(device_selector)?;
-
-    let specs = [
-        CatalogEntrySpec {
-            id: "iyal-pico-int4-qat-kv8",
-            family_tier: "IYAL Pico (50K-200K)",
-            params_label: "86,912",
-            format: "iyalm/iyl4",
-            required_kernel: "nostd_i4_kv8",
-            flash_or_disk_mb: 0.051,
-            peak_ram_mb: 0.075,
-            peak_sram_kb: 22,
-            needs_mcu_compatible: true,
-            experimental: false,
-            license: "Apache-2.0",
-            local_rel_path: Some("models/pico/iyal_pico_s3_qat_i4.iyalm"),
-        },
-        CatalogEntrySpec {
-            id: "iyal-pico-int8-esp32",
-            family_tier: "IYAL Pico (50K-200K)",
-            params_label: "86,912",
-            format: "iyalm/iyl8",
-            required_kernel: "nostd_flash_xip_i8",
-            flash_or_disk_mb: 0.092,
-            peak_ram_mb: 0.16,
-            peak_sram_kb: 69,
-            needs_mcu_compatible: true,
-            experimental: false,
-            license: "Apache-2.0",
-            local_rel_path: Some("models/pico/iyal_pico_esp32_i8.iyalm"),
-        },
-        CatalogEntrySpec {
-            id: "iyal-pico-gated-ssm",
-            family_tier: "IYAL Pico (50K-200K)",
-            params_label: "86,912 (O(1) 512B state)",
-            format: "iyla_research",
-            required_kernel: "scalar_f32",
-            flash_or_disk_mb: 0.33,
-            peak_ram_mb: 0.34,
-            peak_sram_kb: 4,
-            needs_mcu_compatible: true,
-            experimental: true,
-            license: "Apache-2.0",
-            local_rel_path: Some("finetune/checkpoints/pico/arch_research/gated_ssm.json"),
-        },
-        CatalogEntrySpec {
-            id: "iyal-pico-ternary-b158",
-            family_tier: "IYAL Pico (50K-200K)",
-            params_label: "86,592 (1.58-bit QAT)",
-            format: "iyla_ternary",
-            required_kernel: "scalar_f32",
-            flash_or_disk_mb: 0.021,
-            peak_ram_mb: 0.09,
-            peak_sram_kb: 69,
-            needs_mcu_compatible: true,
-            experimental: true,
-            license: "Apache-2.0",
-            local_rel_path: Some("finetune/checkpoints/pico/arch_research/ternary_qat.json"),
-        },
-        CatalogEntrySpec {
-            id: "iyal-micro-420k",
-            family_tier: "IYAL Micro (260K-1M)",
-            params_label: "420K (Target)",
-            format: "iyalm",
-            required_kernel: "nostd_i4_kv8",
-            flash_or_disk_mb: 0.24,
-            peak_ram_mb: 0.38,
-            peak_sram_kb: 140,
-            needs_mcu_compatible: true,
-            experimental: false,
-            license: "Apache-2.0",
-            local_rel_path: None,
-        },
-        CatalogEntrySpec {
-            id: "iyal-tiny-2m",
-            family_tier: "IYAL Tiny (1M-3M)",
-            params_label: "2.0M (Target)",
-            format: "iyalm",
-            required_kernel: "nostd_i4_kv8",
-            flash_or_disk_mb: 1.15,
-            peak_ram_mb: 1.6,
-            peak_sram_kb: 420,
-            needs_mcu_compatible: true,
-            experimental: false,
-            license: "Apache-2.0",
-            local_rel_path: None,
-        },
-        CatalogEntrySpec {
-            id: "iyal-mini-24m",
-            family_tier: "IYAL Mini (15M-30M)",
-            params_label: "24M (Target)",
-            format: "iyal/gguf",
-            required_kernel: "i8_w8a8",
-            flash_or_disk_mb: 16.0,
-            peak_ram_mb: 48.0,
-            peak_sram_kb: 49_152,
-            needs_mcu_compatible: false,
-            experimental: false,
-            license: "Apache-2.0",
-            local_rel_path: None,
-        },
-        CatalogEntrySpec {
-            id: "iyal-nano-270m",
-            family_tier: "IYAL Nano (270M)",
-            params_label: "270M (Target)",
-            format: "iyal/gguf",
-            required_kernel: "gguf_q4_k",
-            flash_or_disk_mb: 190.0,
-            peak_ram_mb: 340.0,
-            peak_sram_kb: 348_160,
-            needs_mcu_compatible: false,
-            experimental: false,
-            license: "Apache-2.0",
-            local_rel_path: None,
-        },
-        CatalogEntrySpec {
-            id: "iyal-lite-tuned",
-            family_tier: "IYAL Lite (600M-0.8B)",
-            params_label: "~752M (Qwen3.5 Q4_K_M)",
-            format: "iyal",
-            required_kernel: "gguf_q4_k",
-            flash_or_disk_mb: 506.6,
-            peak_ram_mb: 650.0,
-            peak_sram_kb: 665_600,
-            needs_mcu_compatible: false,
-            experimental: false,
-            license: "Apache-2.0",
-            local_rel_path: Some("models/iyal-tuned.iyal"),
-        },
-        CatalogEntrySpec {
-            id: "iyal-core-800m",
-            family_tier: "IYAL Core (800M)",
-            params_label: "800M (Target)",
-            format: "iyal/gguf",
-            required_kernel: "gguf_q4_k",
-            flash_or_disk_mb: 550.0,
-            peak_ram_mb: 820.0,
-            peak_sram_kb: 839_680,
-            needs_mcu_compatible: false,
-            experimental: false,
-            license: "Apache-2.0",
-            local_rel_path: None,
-        },
-        CatalogEntrySpec {
-            id: "iyal-plus-2b",
-            family_tier: "IYAL Plus (Up to 2B)",
-            params_label: "2.0B (Target)",
-            format: "iyal/gguf",
-            required_kernel: "gguf_q4_k",
-            flash_or_disk_mb: 1400.0,
-            peak_ram_mb: 2600.0,
-            peak_sram_kb: 2_662_400,
-            needs_mcu_compatible: false,
-            experimental: false,
-            license: "Apache-2.0",
-            local_rel_path: None,
-        },
-    ];
+    let specs = hub_catalog_specs();
 
     let mut items = Vec::with_capacity(specs.len());
-    for s in &specs {
-        // For non-MCU hosts, adapt Pico required kernel to host's i8/i4 support check
-        let mut eff_spec = CatalogEntrySpec {
-            required_kernel: if !hw.is_mcu && (s.format == "iyalm/iyl4" || s.format == "iyalm/iyl8") {
-                "scalar_f32"
-            } else {
-                s.required_kernel
-            },
-            ..*s
-        };
-        let _ = &mut eff_spec;
-        let (cls, reason) = classify_entry(&hw, &eff_spec);
+    for s in specs {
+        let (cls, reason) = classify_for_hw(&hw, s);
 
         let local_path = s.local_rel_path.map(|rel| root.join(rel)).or_else(|| {
             s.local_rel_path.map(|rel| Path::new("..").join(rel))
@@ -431,6 +522,9 @@ pub fn evaluate_hub_catalog(device_selector: &str, root: &Path) -> Result<JsonVa
             ("peak_ram_mb", JsonValue::Number(s.peak_ram_mb)),
             ("peak_sram_kb", JsonValue::Number(s.peak_sram_kb as f64)),
             ("license", JsonValue::String(s.license.into())),
+            ("downloadable", JsonValue::Bool(s.download_url.is_some())),
+            ("download_url", JsonValue::String(s.download_url.unwrap_or("").into())),
+            ("expected_sha256", JsonValue::String(s.expected_sha256.unwrap_or("").into())),
             ("installed_locally", JsonValue::Bool(present)),
             ("integrity_verified", JsonValue::Bool(integrity_ok)),
             ("sha256", JsonValue::String(sha256)),
@@ -452,6 +546,221 @@ pub fn evaluate_hub_catalog(device_selector: &str, root: &Path) -> Result<JsonVa
             ("flash_or_disk_mb", JsonValue::Number(hw.flash_or_disk_mb)),
         ])),
         ("catalog", JsonValue::Array(items)),
+    ]))
+}
+
+fn fetch_url_to_file(url: &str, tmp_dst: &Path) -> Result<usize, String> {
+    if url.chars().any(|c| matches!(c, '\r' | '\n' | '\0' | ' ' | '\t')) || url.contains('@') {
+        return Err("Unsafe characters in download URL".into());
+    }
+    if url.starts_with("http://") {
+        let (host, port, path) = crate::http::parse_http_url(url)?;
+        let addr = format!("{host}:{port}");
+        let mut stream = TcpStream::connect(&addr).map_err(|e| format!("HTTP connect failed ({addr}): {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        let mut raw = Vec::new();
+        stream.take(64 * 1024 * 1024).read_to_end(&mut raw).map_err(|e| e.to_string())?;
+        let sep = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("Malformed HTTP response")?;
+        let hdr = std::str::from_utf8(&raw[..sep]).unwrap_or("");
+        let status: u16 = hdr.lines().next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse().ok()).unwrap_or(500);
+        if status != 200 {
+            return Err(format!("HTTP download returned status {status} from {url}"));
+        }
+        let body = &raw[sep + 4..];
+        if body.is_empty() {
+            return Err("Empty HTTP download payload".into());
+        }
+        std::fs::write(tmp_dst, body).map_err(|e| e.to_string())?;
+        return Ok(body.len());
+    }
+    if url.starts_with("https://") {
+        let dst_str = tmp_dst.to_string_lossy().into_owned();
+        let out = Command::new("curl")
+            .args([
+                "-fSL",
+                "--max-time",
+                "120",
+                "--max-filesize",
+                "536870912",
+                "-A",
+                "IYAL-Model-Hub/1.0",
+                "-o",
+                &dst_str,
+                url,
+            ])
+            .output()
+            .map_err(|e| format!("Failed invoking curl for HTTPS download: {e}"))?;
+        if !out.status.success() {
+            let err_txt = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("HTTPS download failed from {url}: {}", err_txt.trim()));
+        }
+        let len = std::fs::metadata(tmp_dst).map(|m| m.len() as usize).unwrap_or(0);
+        if len == 0 {
+            return Err(format!("Downloaded 0 bytes from {url}"));
+        }
+        return Ok(len);
+    }
+    Err("Unsupported URL scheme (only http:// and https:// supported)".into())
+}
+
+fn verify_downloaded_model_file(path: &Path) -> Result<JsonValue, String> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("iyalm") => verify_iyalm_file(path),
+        Some("iyl8") => {
+            let m = PicoTransformerI8::load_from_file(path)?;
+            Ok(json_obj([("verified", JsonValue::Bool(true)), ("format", JsonValue::String("IYL8".into())), ("params", JsonValue::Number(m.unique_parameter_count() as f64))]))
+        }
+        Some("iyl4") => {
+            let m = PicoTransformerI4::load_from_file(path)?;
+            Ok(json_obj([("verified", JsonValue::Bool(true)), ("format", JsonValue::String("IYL4".into())), ("params", JsonValue::Number(m.unique_parameter_count() as f64))]))
+        }
+        _ => Ok(json_obj([("verified", JsonValue::Bool(true))])),
+    }
+}
+
+/// Hardware-aware model downloader & cryptographic verifier.
+/// When `model_id_opt` is `None` or `"auto"`, selects the top Recommended model for `device_selector`.
+/// Blocks downloads of `Unsupported`/`Experimental` models on the chosen hardware unless `force=true`.
+pub fn download_model_for_hardware(
+    model_id_opt: Option<&str>,
+    device_selector: &str,
+    out_dir: &Path,
+    force: bool,
+    url_override: Option<&str>,
+) -> Result<JsonValue, String> {
+    let hw = resolve_hardware_spec(device_selector)?;
+    let specs = hub_catalog_specs();
+
+    let requested = model_id_opt.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    let selected: &CatalogEntrySpec = if let Some(id) = requested {
+        specs
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| format!("Unknown Hub model id '{id}'"))?
+    } else {
+        // Auto-select top Recommended downloadable model tailored to target hardware
+        let preferred_order: &[&str] = match hw.id.as_str() {
+            "esp32" => &["iyal-pico-int8-esp32", "iyal-pico-int4-qat-kv8"],
+            _ => &["iyal-pico-int4-qat-kv8", "iyal-pico-int8-esp32", "iyal-pico-int4-qat-raw", "iyal-pico-int8-raw"],
+        };
+        let mut found: Option<&CatalogEntrySpec> = None;
+        for pid in preferred_order {
+            if let Some(cand) = specs.iter().find(|s| s.id == *pid && s.download_url.is_some()) {
+                let (c, _) = classify_for_hw(&hw, cand);
+                if matches!(c, CompatClass::Recommended | CompatClass::Compatible) {
+                    found = Some(cand);
+                    break;
+                }
+            }
+        }
+        found.ok_or_else(|| format!("No directly downloadable model fits hardware '{}'", hw.id))?
+    };
+
+    let (compat, reason) = classify_for_hw(&hw, selected);
+    if matches!(compat, CompatClass::Unsupported | CompatClass::Experimental) && !force {
+        return Err(format!(
+            "Blocked download of '{}' on '{}' ({}): {} (pass --force to override)",
+            selected.id,
+            hw.id,
+            compat.as_str(),
+            reason
+        ));
+    }
+
+    let primary_url = url_override
+        .or(selected.download_url)
+        .ok_or_else(|| format!("Model '{}' has no direct download URL (use Ollama `POST /api/models/pull` or train target architecture)", selected.id))?;
+    let fname = selected.download_file.unwrap_or("downloaded_model.bin");
+
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    let dst_path = out_dir.join(fname);
+    let tmp_path = out_dir.join(format!("{fname}.download.tmp"));
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let dl_res = fetch_url_to_file(primary_url, &tmp_path).or_else(|e1| {
+        if url_override.is_none() {
+            if let Some(mir) = selected.mirror_url {
+                return fetch_url_to_file(mir, &tmp_path).map_err(|e2| format!("Primary & mirror downloads failed: {e1} | {e2}"));
+            }
+        }
+        Err(e1)
+    });
+    let bytes = match dl_res {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+
+    let actual_sha = sha256_file_hex(&tmp_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        e
+    })?;
+    if let Some(exp_sha) = selected.expected_sha256 {
+        if !actual_sha.eq_ignore_ascii_case(exp_sha) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!(
+                "SHA-256 checksum mismatch for '{}' (expected {}, got {}) — corrupt/tampered download discarded",
+                selected.id, exp_sha, actual_sha
+            ));
+        }
+    }
+
+    let verify_rep = verify_downloaded_model_file(&tmp_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("Model format verification failed: {e}")
+    })?;
+
+    if dst_path.exists() {
+        let _ = std::fs::remove_file(&dst_path);
+    }
+    std::fs::rename(&tmp_path, &dst_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        e.to_string()
+    })?;
+
+    Ok(json_obj([
+        ("status", JsonValue::String("downloaded_and_verified".into())),
+        ("model_id", JsonValue::String(selected.id.into())),
+        ("hardware", JsonValue::String(hw.id)),
+        ("compatibility", JsonValue::String(compat.as_str().into())),
+        ("reason", JsonValue::String(reason)),
+        ("source_url", JsonValue::String(primary_url.into())),
+        ("saved_path", JsonValue::String(dst_path.to_string_lossy().into_owned())),
+        ("bytes", JsonValue::Number(bytes as f64)),
+        ("sha256", JsonValue::String(actual_sha)),
+        ("license", JsonValue::String(selected.license.into())),
+        ("verification", verify_rep),
+    ]))
+}
+
+pub fn remove_installed_model(target: &str, base_dir: &Path) -> Result<JsonValue, String> {
+    if target.contains("..") || target.contains('/') || target.contains('\\') || target.contains('\0') {
+        return Err("Refused unsafe model removal path".into());
+    }
+    let file_name = hub_catalog_specs()
+        .iter()
+        .find(|s| s.id == target)
+        .and_then(|s| s.download_file)
+        .unwrap_or(target);
+    let path = base_dir.join(file_name);
+    if !path.is_file() {
+        return Err(format!("Installed model not found at '{}'", path.display()));
+    }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+    if !matches!(ext.as_str(), "iyalm" | "iyl8" | "iyl4" | "bin" | "json") {
+        return Err(format!("Refused to delete non-model extension '.{ext}'"));
+    }
+    let bytes = path.metadata().map(|m| m.len()).unwrap_or(0);
+    std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+    Ok(json_obj([
+        ("status", JsonValue::String("removed".into())),
+        ("path", JsonValue::String(path.to_string_lossy().into_owned())),
+        ("freed_bytes", JsonValue::Number(bytes as f64)),
     ]))
 }
 
@@ -497,6 +806,8 @@ pub fn handle_hub_cli(args: &[String]) -> i32 {
     let mut out_path: Option<PathBuf> = None;
     let mut target = String::from("esp32");
     let mut quant = String::from("i8");
+    let mut url_override: Option<String> = None;
+    let mut force = false;
     let mut pos: Vec<String> = Vec::new();
 
     let mut i = 1usize;
@@ -517,6 +828,14 @@ pub fn handle_hub_cli(args: &[String]) -> i32 {
             "--quant" if i + 1 < args.len() => {
                 quant = args[i + 1].clone();
                 i += 2;
+            }
+            "--url" if i + 1 < args.len() => {
+                url_override = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--force" => {
+                force = true;
+                i += 1;
             }
             other => {
                 pos.push(other.to_string());
@@ -580,6 +899,28 @@ pub fn handle_hub_cli(args: &[String]) -> i32 {
                 Err(e) => { eprintln!("Import/compile failed: {e}"); 1 }
             }
         }
+        "download" | "install" | "update" => {
+            let model_id = pos.first().map(String::as_str);
+            let dst_dir = out_path.unwrap_or_else(|| PathBuf::from("models/downloads"));
+            match download_model_for_hardware(model_id, &device, &dst_dir, force, url_override.as_deref()) {
+                Ok(rep) => { println!("{}", rep.to_json_string()); 0 }
+                Err(e) => { eprintln!("Hub download error: {e}"); 1 }
+            }
+        }
+        "remove" => {
+            let target_id = match pos.first() {
+                Some(s) => s.as_str(),
+                None => {
+                    eprintln!("Usage: iyal hub remove <model-id|filename> [--out-dir dir]");
+                    return 1;
+                }
+            };
+            let base_dir = out_path.unwrap_or_else(|| PathBuf::from("models/downloads"));
+            match remove_installed_model(target_id, &base_dir) {
+                Ok(rep) => { println!("{}", rep.to_json_string()); 0 }
+                Err(e) => { eprintln!("Hub remove error: {e}"); 1 }
+            }
+        }
         "export-mcu" => {
             let dst = out_path.unwrap_or_else(|| PathBuf::from("dist/pico-esp32-bundle"));
             match export_mcu_release_bundle(&dst) {
@@ -620,7 +961,7 @@ pub fn handle_hub_cli(args: &[String]) -> i32 {
             }
         }
         _ => {
-            println!("Usage: iyal hub <catalog [--device auto|esp32|esp32-s3|raspberry-pi|android-termux|laptop-8gb|workstation] | verify [path] | import [src] [--target esp32|esp32-s3] [--quant i8|i4] | export-mcu [--out-dir dist/pico-esp32-bundle] | bench>");
+            println!("Usage: iyal hub <catalog [--device auto|esp32|esp32-s3|raspberry-pi|android-termux|laptop-8gb|workstation] | download [model-id|auto] [--device ...] [--out-dir models/downloads] [--force] | update <id> | remove <id> | verify [path] | import [src] [--target esp32|esp32-s3] [--quant i8|i4] | export-mcu [--out-dir dist/pico-esp32-bundle] | bench>");
             0
         }
     }
@@ -657,5 +998,61 @@ mod tests {
         let host = evaluate_hub_catalog("laptop-8gb", Path::new("..")).unwrap();
         let cat_host = host.get("catalog").and_then(|v| v.as_array()).unwrap();
         assert_eq!(get_compat(cat_host, "iyal-lite-tuned"), "Recommended");
+    }
+
+    #[test]
+    fn test_hub_hardware_gated_download_sha256_verify_and_tamper_rejection() {
+        let src_file = if Path::new("models/pico/iyal_pico_esp32_i8.iyalm").is_file() {
+            PathBuf::from("models/pico/iyal_pico_esp32_i8.iyalm")
+        } else {
+            PathBuf::from("../models/pico/iyal_pico_esp32_i8.iyalm")
+        };
+        let valid_bytes = std::fs::read(&src_file).unwrap();
+
+        // 1. Hardware guard MUST refuse incompatible target model before downloading
+        let tmp_dir = std::env::temp_dir().join(format!("iyal_hub_dl_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let blocked = download_model_for_hardware(Some("iyal-tiny-2m"), "esp32", &tmp_dir, false, None);
+        assert!(blocked.is_err(), "Expected esp32 incompatible model download to be blocked");
+
+        // 2. Serve valid artifact over local HTTP TcpListener -> auto-select & verify SHA-256
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let good_payload = valid_bytes.clone();
+        let mut corrupt_payload = valid_bytes;
+        corrupt_payload[32] ^= 0xAA;
+
+        std::thread::spawn(move || {
+            for (idx, mut s) in listener.incoming().flatten().take(2).enumerate() {
+                let mut req_buf = [0u8; 1024];
+                let _ = s.read(&mut req_buf);
+                let body = if idx == 0 { &good_payload } else { &corrupt_payload };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                let _ = s.write_all(body);
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/iyal_pico_esp32_i8.iyalm");
+        let rep = download_model_for_hardware(None, "esp32", &tmp_dir, false, Some(&url)).unwrap();
+        assert_eq!(rep.get("status").and_then(|v| v.as_str()), Some("downloaded_and_verified"));
+        assert_eq!(rep.get("model_id").and_then(|v| v.as_str()), Some("iyal-pico-int8-esp32"));
+        assert!(tmp_dir.join("iyal_pico_esp32_i8.iyalm").is_file());
+
+        // Remove works cleanly
+        let rem = remove_installed_model("iyal-pico-int8-esp32", &tmp_dir).unwrap();
+        assert_eq!(rem.get("status").and_then(|v| v.as_str()), Some("removed"));
+        assert!(!tmp_dir.join("iyal_pico_esp32_i8.iyalm").is_file());
+
+        // 3. Corrupted HTTP download MUST reject SHA-256 mismatch and leave zero corrupt file
+        let bad = download_model_for_hardware(Some("iyal-pico-int8-esp32"), "esp32", &tmp_dir, false, Some(&url));
+        assert!(bad.is_err(), "Corrupt download must fail SHA-256 check");
+        assert!(!tmp_dir.join("iyal_pico_esp32_i8.iyalm").is_file());
+        assert!(!tmp_dir.join("iyal_pico_esp32_i8.iyalm.download.tmp").is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

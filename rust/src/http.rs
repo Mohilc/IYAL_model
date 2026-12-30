@@ -682,10 +682,26 @@ pub fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         return;
     }
 
-    if method == "GET" && path == "/api/hub" {
-        match crate::model_hub::evaluate_hub_catalog("auto", Path::new(".")) {
+    if method == "GET" && (path == "/api/hub" || path.starts_with("/api/hub?")) {
+        let dev = path
+            .split_once("device=")
+            .map(|(_, r)| r.split('&').next().unwrap_or("auto"))
+            .unwrap_or("auto");
+        match crate::model_hub::evaluate_hub_catalog(dev, Path::new(".")) {
             Ok(rep) => write_http(&mut stream, 200, "application/json", rep.to_json_string().as_bytes()),
-            Err(e) => write_http(&mut stream, 500, "application/json", json_obj([("error", JsonValue::String(e))]).to_json_string().as_bytes()),
+            Err(e) => write_http(&mut stream, 400, "application/json", json_obj([("error", JsonValue::String(e))]).to_json_string().as_bytes()),
+        }
+        return;
+    }
+
+    if method == "POST" && path == "/api/hub/download" {
+        let req_json = parse_json(&body_str).unwrap_or(JsonValue::Null);
+        let id = req_json.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+        let dev = req_json.get("device").and_then(|v| v.as_str()).unwrap_or("auto");
+        let force = req_json.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+        match crate::model_hub::download_model_for_hardware(id, dev, Path::new("models/downloads"), force, None) {
+            Ok(rep) => write_http(&mut stream, 200, "application/json", rep.to_json_string().as_bytes()),
+            Err(e) => write_http(&mut stream, 400, "application/json", json_obj([("error", JsonValue::String(e))]).to_json_string().as_bytes()),
         }
         return;
     }

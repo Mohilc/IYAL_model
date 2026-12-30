@@ -8,6 +8,7 @@ rust/target/
 rust/iyal_core/target/
 models/*.gguf
 models/*.iyal
+models/downloads/
 finetune/data/
 finetune/checkpoints/
 finetune/__pycache__/
