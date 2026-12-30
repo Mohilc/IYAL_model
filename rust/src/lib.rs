@@ -735,10 +735,10 @@ fn execute_adaptive_bundle(plan: &json::JsonValue, bundle_dir: &Path) -> Result<
     let feature = plan.get("target_profile").and_then(|v| v.as_str()).unwrap_or("profile-laptop");
     let cargo_profile = plan.get("cargo_profile").and_then(|v| v.as_str()).unwrap_or("release");
     let target_triple = plan.get("target_triple").and_then(|v| v.as_str()).unwrap_or("native");
-    let manifest = if Path::new("rust/Cargo.toml").is_file() {
-        "rust/Cargo.toml"
+    let (manifest, deploy_target_dir) = if Path::new("rust/Cargo.toml").is_file() {
+        ("rust/Cargo.toml", "rust/target/deploy-cache")
     } else {
-        "Cargo.toml"
+        ("Cargo.toml", "target/deploy-cache")
     };
 
     let mut cmd = std::process::Command::new("cargo");
@@ -746,6 +746,8 @@ fn execute_adaptive_bundle(plan: &json::JsonValue, bundle_dir: &Path) -> Result<
         "build",
         "--manifest-path",
         manifest,
+        "--target-dir",
+        deploy_target_dir,
         "--profile",
         cargo_profile,
         "--no-default-features",
